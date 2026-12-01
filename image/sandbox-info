@@ -1,0 +1,44 @@
+#!/bin/bash
+# Describes the agent-sandbox container this runs in, from the AGENT_SANDBOX_*
+# variables vm.sh sets when it starts the container.
+set -u
+
+if [ -z "${AGENT_SANDBOX:-}" ]; then
+    echo "Not started by agent-sandbox's vm.sh: no details available."
+    exit 0
+fi
+
+none() { if [ -n "$1" ]; then echo "$1"; else echo "${2:-none}"; fi; }
+
+echo "agent-sandbox container (Debian, user: $(id -un), passwordless sudo)"
+echo
+echo "Project (shared live with the host):"
+echo "  ${AGENT_SANDBOX_PROJECT:-?}"
+echo
+echo "Extra folders from the host:"
+if [ -n "${AGENT_SANDBOX_MOUNTS:-}" ]; then
+    echo "${AGENT_SANDBOX_MOUNTS}" | tr ';' '\n' | sed 's/^ */  /'
+else
+    echo "  none"
+fi
+echo
+echo "This container's own folders (not shared with the host):"
+echo "  $(none "${AGENT_SANDBOX_PLATFORM_DIRS:-}")"
+echo
+echo "Docker network:"
+if [ -n "${AGENT_SANDBOX_NETWORK:-}" ]; then
+    echo "  ${AGENT_SANDBOX_NETWORK}"
+    echo "  services (host:port inside the network):"
+    for s in ${AGENT_SANDBOX_SERVICES:-}; do echo "    $s"; done
+    [ -n "${AGENT_SANDBOX_SERVICES:-}" ] || echo "    none running"
+else
+    echo "  none: services started on the host with docker are not reachable"
+fi
+echo
+echo "Git hosts with a read token (HTTPS):"
+echo "  $(none "${AGENT_SANDBOX_GIT_TOKENS:-}" "none: private repositories cannot be cloned")"
+echo
+echo "Ports published to the host (host:container):"
+echo "  $(none "${AGENT_SANDBOX_PORTS:-}" "none: the user cannot open servers you start")"
+echo
+echo "Not available: Docker, SSH keys, the rest of the host's files."

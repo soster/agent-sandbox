@@ -11,6 +11,7 @@ Coding agents run with full filesystem access on your machine — including SSH 
 - Python 3 with pip, venv and uv
 - A C/C++ toolchain (`build-essential`) for native npm/pip modules
 - GitHub CLI (`gh`)
+- Browser automation: [`agent-browser`](https://github.com/vercel-labs/agent-browser) with Debian's Chromium (used by the pi extension `pi-agent-browser-native`)
 - Node.js LTS with npm (pinned, from the official Node image)
 - Claude Code and pi pre-installed, at pinned versions
 - Full outbound internet access
@@ -56,7 +57,7 @@ docker build -t agent-sandbox:latest .
 | `./vm.sh exec <project> <cmd>` | Run command in running container |
 | `./vm.sh stop <project>` | Stop container |
 | `./vm.sh logs <project>` | View container logs |
-| `./vm.sh rm <project>` | Stop and remove container |
+| `./vm.sh rm <project>` | Stop and remove container, and the project's own `.venv` / `node_modules` volumes |
 | `./vm.sh config` | Interactive shell into config volume |
 
 ### Options
@@ -161,7 +162,7 @@ HOST_MOUNTS=../shared-lib,../docs:ro
 
 # 4. When done, stop or remove
 ./vm.sh stop ~/git/my-project   # stops the container (it is removed on stop)
-./vm.sh rm ~/git/my-project     # removes it immediately
+./vm.sh rm ~/git/my-project     # removes it now, with its .venv / node_modules volumes
 ```
 
 ## Connecting to Local AI Providers
@@ -193,7 +194,14 @@ This adds `mini` → `192.168.178.138` to the container's `/etc/hosts`, so your 
 
 ### Using `.env` Files
 
-`vm.sh` loads `<project>/.env` automatically for the `run`, `claude` and `pi` commands. Surrounding quotes around values are stripped, and CLI flags (`-e`) override `.env` values.
+`vm.sh` loads `<project>/.env` automatically for the `run`, `claude` and `pi` commands. Surrounding quotes around values are stripped, and CLI flags (`-e`) override `.env` values. Each variable reaches the container once, with its winning value.
+
+Keys starting with `HOST_` configure the sandbox and are never passed in. A key `SANDBOX_<NAME>` sets `<NAME>` **only inside the sandbox** and beats a plain `<NAME>` from `.env`. So one `.env` can serve the app on your machine and in the sandbox:
+
+```
+DATABASE_URL=postgres://app:secret@localhost:5433/app          # on your machine
+SANDBOX_DATABASE_URL=postgres://app:secret@db:5432/app         # in the sandbox
+```
 
 Example `~/git/my-project/.env`:
 ```
@@ -205,6 +213,35 @@ Then just run:
 ```bash
 ./vm.sh pi ~/git/my-project
 ```
+
+### Services from docker compose (databases, ...)
+
+The sandbox has no Docker, on purpose. When a project's dev script starts a database or other services with `docker compose`, start them **on your machine** and let the sandbox join their network:
+
+```
+# <project>/.env
+HOST_NETWORK=myapp_default                                      # <compose project>_default
+SANDBOX_DATABASE_URL=postgres://app:secret@db:5432/app          # service name, inside port
+```
+
+The agent then reaches each service by its compose name and inside port (`db:5432`), not via `localhost` and the published port. `vm.sh` refuses to start when the network does not exist yet, and prints the services it found. Joining a network gives the sandbox access to everything on it — your dev database included.
+
+### Private git repositories
+
+The sandbox has no SSH keys. For dependencies or packages from private git hosts, give it a **read-only** access token per host:
+
+```
+# <project>/.env, or exported in ~/.zshrc for every project
+HOST_GIT_TOKENS=git.example.com=~/.config/git-read-token,git.other.org=~/.config/other-token
+```
+
+Each token file is mounted read-only into the container, and git gets a credential helper for that host that reads it (token as user name, password `x-oauth-basic`, which Forgejo, Gitea and GitHub accept). git, uv, pip and npm then clone over HTTPS. The token never becomes an environment variable, so it stays out of `docker inspect`, but the agent can read the file — use a token that can only read. A configured token file that does not exist is an error.
+
+## What the agent knows about the sandbox
+
+The image tells both agents that they run in this container: `/AGENTS.md` (pi reads `AGENTS.md` from every parent folder of the project) and `/etc/claude-code/CLAUDE.md` (Claude Code's managed instructions) explain that there is no Docker, that the project folder is your real folder, that host paths like `/Library/...` don't exist in here without being broken, and that services and private git hosts need the setup above. Neither can be overridden by the config volume or a project.
+
+For the details of the running container, the agent runs `sandbox-info`: project, extra folders, its own `.venv` / `node_modules`, Docker network and reachable services, git hosts with a token, published ports. `vm.sh` passes these as `AGENT_SANDBOX_*` variables.
 
 ## Running pi
 
@@ -260,8 +297,9 @@ agent-sandbox/
 ├── Dockerfile              # Base image: Debian + tools + agents, all versions pinned
 ├── vm.sh                   # Wrapper script for all operations
 ├── seed/                   # Optional starting config for a new volume (see seed/README.md)
+├── image/                  # Copied into the image: AGENTS.md (what the agent must know), sandbox-info
 ├── tests/vm-test.sh        # Unit tests for vm.sh (no Docker needed)
-├── .dockerignore           # Build context = Dockerfile + seed/ only
+├── .dockerignore           # Build context = Dockerfile + seed/ + image/ only
 └── .gitignore
 ```
 
@@ -277,6 +315,15 @@ agent-sandbox/
 
 Mounting the project at its own path matters: Claude Code and pi file sessions and memory by working directory. With every project at the same path, one project's `--continue` would pick up another project's session.
 
+### Own `.venv` and `node_modules`
+
+The project folder is shared live between your machine and the container, but a `.venv` or `node_modules` holds binaries for one operating system: a `uv sync` or `npm install` in the container would replace your Mac's with a Linux one (and the other way round). So inside the container each of these folders is covered by a **volume of its own per project** (`agent-sandbox-<container>-venv`, `…-node_modules`):
+
+- The container installs into its own copy; yours on the host is never touched, and vice versa.
+- Used when the folder exists or the project has a marker file: `pyproject.toml`, `requirements.txt`, `setup.py` or `uv.lock` for `.venv`; `package.json` for `node_modules` (`PLATFORM_DIRS` in `vm.sh`).
+- The volumes outlive the container, so dependencies are installed once. `vm.sh rm <project>` deletes them; the next start creates empty ones.
+- Projects that keep their virtualenv elsewhere (e.g. `venv/`) are not covered.
+
 ### Config Volume
 
 The `agent-sandbox-config` Docker volume persists agent configuration, logins, skills and sessions across containers:
@@ -285,6 +332,7 @@ The `agent-sandbox-config` Docker volume persists agent configuration, logins, s
 |--------|----------|---------|
 | `~/.agent-config/claude` | `CLAUDE_CONFIG_DIR` | Claude Code (incl. `.claude.json`) |
 | `~/.agent-config/pi` | `PI_CODING_AGENT_DIR` | pi |
+| `~/.agent-config/pi-home` | `~/.pi` is a link to it | pi extensions that write to `~/.pi` themselves, e.g. the browser profile with your logins (`~/.pi/agent-browser`) |
 
 Use `./vm.sh config` to open a shell and manage these files. To start from scratch, remove the volume (`docker volume rm agent-sandbox-config`); the next container creates it again.
 
@@ -351,7 +399,8 @@ docker run --rm agent-sandbox:latest bash -c 'claude --version && pi --version'
 
 ## Security
 
-- **Host isolation:** Only the project directory and config volume are mounted. The container cannot see your home directory, SSH keys, or other projects' files.
+- **Host isolation:** Only the project directory and config volume are mounted (plus what you add: `-m`/`HOST_MOUNTS`, `HOST_SKILLS` read-only, `HOST_GIT_TOKENS` read-only). The container cannot see your home directory, SSH keys, or other projects' files.
+- **Docker networks:** `HOST_NETWORK` connects the sandbox to that network's services (e.g. your dev database) — only to that network.
 - **Shared config volume:** All projects share one config volume, so an agent can read the session history other projects left there (e.g. `~/.claude/projects/`, pi sessions).
 - **No Docker access:** The Docker socket is not mounted, so the container cannot control Docker.
 - **Non-root user:** All containers run as `agent` (UID 1000), not root.
@@ -379,9 +428,9 @@ RUN apt-get update && apt-get install -y ruby go ...
 
 ### Update the pinned versions
 
-The base image, Node.js, uv, gh and both agents are pinned with build arguments at
+The base image, Node.js, uv, gh, agent-browser and both agents are pinned with build arguments at
 the top of the `Dockerfile` (`DEBIAN_TAG`, `NODE_VERSION`, `UV_VERSION`, `GH_VERSION`,
-`CLAUDE_CODE_VERSION`, `PI_VERSION`). Other apt packages follow Debian trixie's
+`CLAUDE_CODE_VERSION`, `PI_VERSION`, `AGENT_BROWSER_VERSION`). Other apt packages follow Debian trixie's
 current updates at build time. Claude Code comes from Anthropic's native installer
 (`~/.local/bin/claude` in the image), pi from npm. Self-updates are disabled
 (`DISABLE_AUTOUPDATER=1`), because an update made inside a container would be

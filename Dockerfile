@@ -13,6 +13,7 @@ FROM debian:${DEBIAN_TAG}
 ARG GH_VERSION=2.106.0
 ARG CLAUDE_CODE_VERSION=2.1.333
 ARG PI_VERSION=1.7.0
+ARG AGENT_BROWSER_VERSION=0.45.0
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -38,6 +39,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libatomic1 \
     && rm -rf /var/lib/apt/lists/*
 
+# Browser for agent-browser. Chrome for Testing (agent-browser's own download)
+# has no Linux ARM64 build, so Debian's Chromium is used on every architecture.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    chromium \
+    fonts-liberation \
+    fonts-noto-color-emoji \
+    && rm -rf /var/lib/apt/lists/*
+
 # GitHub CLI from GitHub's apt repository (Debian's own package is years old).
 RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
         -o /usr/share/keyrings/githubcli-archive-keyring.gpg \
@@ -57,6 +66,12 @@ COPY --from=uv /uv /uvx /usr/local/bin/
 RUN npm install -g "@earendil-works/pi-coding-agent@${PI_VERSION}" \
     && npm cache clean --force
 
+# agent-browser: browser automation CLI, used by the pi extension
+# pi-agent-browser-native. Its postinstall links the native binary.
+RUN npm install -g --allow-scripts=agent-browser "agent-browser@${AGENT_BROWSER_VERSION}" \
+    && npm cache clean --force
+ENV AGENT_BROWSER_EXECUTABLE_PATH=/usr/bin/chromium
+
 # --system so the identity applies to the agent user (a --global set here,
 # while still root, would land in /root/.gitconfig).
 RUN git config --system user.email "agent@agent-sandbox.local" \
@@ -65,6 +80,15 @@ RUN git config --system user.email "agent@agent-sandbox.local" \
 RUN groupadd -g 1000 agent \
     && useradd -m -u 1000 -g agent -s /bin/bash agent \
     && echo "agent ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/agent
+
+# Tells the agents they run in this sandbox and what that means (no Docker,
+# shared project folder, ...); `sandbox-info` prints the details of the running
+# container. pi reads AGENTS.md from every parent directory of its working
+# directory, up to /; Claude Code reads the managed /etc/claude-code/CLAUDE.md.
+# Neither can be overridden by the config volume or a project.
+COPY image/AGENTS.md /AGENTS.md
+COPY image/sandbox-info /usr/local/bin/sandbox-info
+RUN mkdir -p /etc/claude-code && ln -s /AGENTS.md /etc/claude-code/CLAUDE.md
 
 USER agent
 
@@ -87,6 +111,12 @@ ENV CLAUDE_CONFIG_DIR=/home/agent/.agent-config/claude \
 # host skills into them (HOST_SKILLS) and Docker would otherwise create them as
 # root. pi also reads ~/.agents/skills.
 RUN mkdir -p "$CLAUDE_CONFIG_DIR/skills" "$PI_CODING_AGENT_DIR" /home/agent/.agents/skills
+
+# Some pi extensions ignore PI_CODING_AGENT_DIR and write under ~/.pi (e.g.
+# pi-agent-browser-native: ~/.pi/config and the browser profile with your
+# logins in ~/.pi/agent-browser). ~/.pi points into the volume so that persists.
+RUN mkdir -p /home/agent/.agent-config/pi-home \
+    && ln -s /home/agent/.agent-config/pi-home /home/agent/.pi
 
 # Personal starting config for a new volume, e.g. seed/pi/settings.json with
 # the pi packages to install (see seed/README.md). .dockerignore leaves out the

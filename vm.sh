@@ -9,7 +9,15 @@ RESOLV_CONF="${RESOLV_CONF:-/etc/resolv.conf}"
 # Claude Code reads $CLAUDE_CONFIG_DIR/skills.
 SKILL_TARGETS="/home/agent/.agents/skills /home/agent/.agent-config/claude/skills"
 # Keys that configure the sandbox itself; never passed into the container.
-SANDBOX_KEYS="HOST_EXTRA_HOSTS|HOST_SKILLS|HOST_MOUNTS"
+SANDBOX_KEYS="HOST_EXTRA_HOSTS|HOST_SKILLS|HOST_MOUNTS|HOST_NETWORK|HOST_GIT_TOKENS"
+# Folders holding binaries for one operating system: <folder>:<marker files>.
+# Inside the container each one is covered by a volume of its own per project,
+# so the Linux .venv / node_modules never overwrite the host's (and the other
+# way round). Used when the folder or one of the marker files exists.
+PLATFORM_DIRS=".venv:pyproject.toml,requirements.txt,setup.py,uv.lock
+node_modules:package.json"
+# Where HOST_GIT_TOKENS files appear in the container, one file per git host.
+GIT_TOKEN_DIR="/run/agent-sandbox/git-tokens"
 
 # Agents runnable as a subcommand: <subcommand>:<binary>:<label>:<dir flag>
 # <dir flag> is the agent's option for allowing work in another folder; vm.sh
@@ -36,7 +44,8 @@ Commands:
   logs <project>
       View container logs
   rm <project>
-      Remove the container immediately
+      Remove the container immediately, and the project's own .venv /
+      node_modules volumes
   config
       Interactive shell into config volume
 
@@ -51,6 +60,12 @@ Options:
                       --add-dir for it. Also HOST_MOUNTS=a,b:ro in .env
   -e HOST_SKILLS=dir  Share the skills in these host folders read-only
                       (comma-separated; also from .env or an exported variable)
+  -e HOST_NETWORK=net Join this Docker network, e.g. a compose project's
+                      <name>_default, to reach its services by name (db:5432)
+  -e HOST_GIT_TOKENS=host=file[,...]
+                      Let git (and uv, npm, ...) clone from these private hosts
+                      with the read token in <file>, mounted read-only
+  -e SANDBOX_X=value  Set X to value only inside the sandbox (beats X from .env)
   -- <args>           Arguments passed to the agent, or the command to run
                       instead of the default one (run)
 
@@ -176,6 +191,23 @@ host_skill_dirs() {
     done
 }
 
+# A sandbox setting: -e beats .env beats vm.sh's own environment (an `export`
+# in the shell sets it for every project). Sets SETTING to the value and
+# SETTING_BASE to the folder a relative path in it is relative to: the project
+# for .env, else the current directory. Reads cli_env, file_env and project
+# from build_container_spec (bash locals are visible to called functions).
+sandbox_setting() {
+    local key="$1"
+    SETTING="${!key:-}"
+    SETTING_BASE="$(pwd)"
+    if env_has "$key" "$cli_env"; then
+        SETTING="$(env_get "$key" "$cli_env")"
+    elif env_has "$key" "$file_env"; then
+        SETTING="$(env_get "$key" "$file_env")"
+        SETTING_BASE="$project"
+    fi
+}
+
 # Append one extra folder to SPEC_MOUNTS[] as "path<TAB>ro|rw". The folder is
 # mounted at its own path, like the project, so relative paths between repos
 # (../shared-lib) work as on the host. Duplicates and the project itself are
@@ -207,19 +239,20 @@ add_extra_mount() {
 #   SPEC_ENV[]    KEY=VALUE variables for the container
 #   SPEC_SKILLS[] "name<TAB>host path" of each host skill to mount read-only
 #   SPEC_MOUNTS[] "path<TAB>ro|rw" of each extra folder (other repos)
+#   SPEC_NETWORK  Docker network to join (HOST_NETWORK), or empty
+#   SPEC_GIT_TOKENS[] "host<TAB>token file" (HOST_GIT_TOKENS)
 #
-# Precedence: .env values are emitted first and CLI -e values last, so the CLI
-# wins (later -e flags override earlier ones). Extra hosts are ordered the other
-# way round because the first matching /etc/hosts entry wins.
+# Container variables: -e beats .env. A SANDBOX_<NAME> key sets <NAME> only in
+# the sandbox and beats a plain <NAME> from the same source (and from .env when
+# given with -e), so a project's .env can serve the host and the sandbox. Each
+# variable is passed once, with its winning value. Extra hosts are ordered
+# CLI first because the first matching /etc/hosts entry wins.
 #
-# HOST_SKILLS is a comma-separated list of host folders holding skills. It is
-# taken from -e, else .env, else vm.sh's own environment (so an `export` in the
-# shell enables it everywhere); an empty value turns it off. When two folders
-# hold a skill of the same name, the first folder wins.
-#
-# Extra folders come from every -m flag (PARSED_MOUNTS[], relative to the
-# current directory) plus HOST_MOUNTS, which follows the same precedence as
-# HOST_SKILLS; a relative path in .env is relative to the project.
+# The HOST_* settings follow sandbox_setting's precedence; an empty value turns
+# one off. HOST_SKILLS: comma-separated host folders holding skills; when two
+# hold a skill of the same name, the first folder wins. Extra folders come from
+# every -m flag (PARSED_MOUNTS[], relative to the current directory) plus
+# HOST_MOUNTS. HOST_GIT_TOKENS: comma-separated host=token-file pairs.
 #
 # Usage: build_container_spec <project> [KEY=VALUE...]
 build_container_spec() {
@@ -230,6 +263,8 @@ build_container_spec() {
     SPEC_ENV=()
     SPEC_SKILLS=()
     SPEC_MOUNTS=()
+    SPEC_NETWORK=""
+    SPEC_GIT_TOKENS=()
 
     local line
     while IFS= read -r line; do
@@ -254,14 +289,9 @@ build_container_spec() {
         done
     done
 
-    local skills="${HOST_SKILLS:-}"
-    if env_has HOST_SKILLS "$cli_env"; then
-        skills="$(env_get HOST_SKILLS "$cli_env")"
-    elif env_has HOST_SKILLS "$file_env"; then
-        skills="$(env_get HOST_SKILLS "$file_env")"
-    fi
+    sandbox_setting HOST_SKILLS
     local skill_dirs dir name real seen=$'\n'
-    IFS=',' read -ra skill_dirs <<< "$skills"
+    IFS=',' read -ra skill_dirs <<< "$SETTING"
     for dir in ${skill_dirs[@]+"${skill_dirs[@]}"}; do
         [ -n "$dir" ] || continue
         dir="$(expand_home "$dir")"
@@ -284,29 +314,57 @@ build_container_spec() {
     for entry in ${PARSED_MOUNTS[@]+"${PARSED_MOUNTS[@]}"}; do
         add_extra_mount "$entry" "$(pwd)" "$project"
     done
-    local mounts="${HOST_MOUNTS:-}" mounts_base mount_list
-    mounts_base="$(pwd)"
-    if env_has HOST_MOUNTS "$cli_env"; then
-        mounts="$(env_get HOST_MOUNTS "$cli_env")"
-    elif env_has HOST_MOUNTS "$file_env"; then
-        mounts="$(env_get HOST_MOUNTS "$file_env")"
-        mounts_base="$project"
-    fi
-    IFS=',' read -ra mount_list <<< "$mounts"
+    sandbox_setting HOST_MOUNTS
+    local mount_list
+    IFS=',' read -ra mount_list <<< "$SETTING"
     for entry in ${mount_list[@]+"${mount_list[@]}"}; do
         [ -n "$entry" ] || continue
-        add_extra_mount "$entry" "$mounts_base" "$project"
+        add_extra_mount "$entry" "$SETTING_BASE" "$project"
     done
 
-    # The SANDBOX_KEYS configure the sandbox itself; they are consumed above
-    # and never passed into the container as variables.
-    for line in "$(env_without "$SANDBOX_KEYS" "$file_env")" \
-                "$(env_without "$SANDBOX_KEYS" "$cli_env")"; do
-        [ -z "$line" ] && continue
-        while IFS= read -r entry; do
-            [ -n "$entry" ] && SPEC_ENV+=("$entry")
-        done <<< "$line"
+    sandbox_setting HOST_NETWORK
+    SPEC_NETWORK="$SETTING"
+
+    sandbox_setting HOST_GIT_TOKENS
+    local token_list host file
+    IFS=',' read -ra token_list <<< "$SETTING"
+    for entry in ${token_list[@]+"${token_list[@]}"}; do
+        [ -n "$entry" ] || continue
+        host="${entry%%=*}"
+        file="${entry#*=}"
+        [ "$host" != "$entry" ] && [ -n "$file" ] \
+            || die "HOST_GIT_TOKENS entry must be host=token-file: $entry"
+        [[ "$host" =~ ^[A-Za-z0-9.-]+(:[0-9]+)?$ ]] \
+            || die "HOST_GIT_TOKENS: not a host name: $host"
+        file="$(expand_home "$file")"
+        [[ "$file" = /* ]] || file="$SETTING_BASE/$file"
+        [ -f "$file" ] || die "git token file for $host not found: $file"
+        case "$file" in *,*) die "git token file path contains a comma: $file" ;; esac
+        SPEC_GIT_TOKENS+=("${host}"$'\t'"${file}")
     done
+
+    # Container variables. The SANDBOX_KEYS configure the sandbox itself and
+    # are never passed in. Order: .env, .env's SANDBOX_*, -e, -e's SANDBOX_*;
+    # later wins, and only the winning value of each variable is kept.
+    local ordered=() source_env
+    for source_env in "$file_env" "$cli_env"; do
+        source_env="$(env_without "$SANDBOX_KEYS" "$source_env")"
+        while IFS= read -r entry; do
+            case "$entry" in ""|SANDBOX_*) continue ;; esac
+            ordered+=("$entry")
+        done <<< "$source_env"
+        while IFS= read -r entry; do
+            case "$entry" in SANDBOX_?*=*) ordered+=("${entry#SANDBOX_}") ;; esac
+        done <<< "$source_env"
+    done
+    local i key seen_keys=$'\n' kept=()
+    for (( i = ${#ordered[@]} - 1; i >= 0; i-- )); do
+        key="${ordered[$i]%%=*}"
+        case "$seen_keys" in *$'\n'"$key"$'\n'*) continue ;; esac
+        seen_keys="${seen_keys}${key}"$'\n'
+        kept=("${ordered[$i]}" ${kept[@]+"${kept[@]}"})
+    done
+    SPEC_ENV=(${kept[@]+"${kept[@]}"})
 }
 
 # Render the current spec as docker run flags into DOCKER_SPEC_ARGS[].
@@ -326,6 +384,25 @@ render_docker_args() {
         if [ "$mode" = ro ]; then arg="${arg},readonly"; fi
         DOCKER_SPEC_ARGS+=(--mount "$arg")
     done
+
+    # Git credentials: each token file read-only at GIT_TOKEN_DIR/<host>, and a
+    # credential helper for that host reading it, configured through git's
+    # GIT_CONFIG_* variables. The token itself never becomes a variable, so it
+    # stays out of `docker inspect`. Token as user name, password
+    # "x-oauth-basic": what Forgejo, Gitea and GitHub accept for a token.
+    local host file helper count=0
+    for x in ${SPEC_GIT_TOKENS[@]+"${SPEC_GIT_TOKENS[@]}"}; do
+        host="${x%%$tab*}"
+        file="${x#*$tab}"
+        DOCKER_SPEC_ARGS+=(--mount "type=bind,source=${file},target=${GIT_TOKEN_DIR}/${host},readonly")
+        helper="!f() { test \"\$1\" = get || exit 0; echo \"username=\$(tr -d '[:space:]' < ${GIT_TOKEN_DIR}/${host})\"; echo password=x-oauth-basic; }; f"
+        DOCKER_SPEC_ARGS+=(-e "GIT_CONFIG_KEY_${count}=credential.https://${host}.helper")
+        DOCKER_SPEC_ARGS+=(-e "GIT_CONFIG_VALUE_${count}=${helper}")
+        count=$((count + 1))
+    done
+    if [ "$count" -gt 0 ]; then DOCKER_SPEC_ARGS+=(-e "GIT_CONFIG_COUNT=${count}"); fi
+
+    if [ -n "$SPEC_NETWORK" ]; then DOCKER_SPEC_ARGS+=(--network "$SPEC_NETWORK"); fi
 
     # Each host skill read-only at every place an agent looks for skills.
     # --mount rather than -v, so a ':' in the host path cannot split it.
@@ -396,6 +473,40 @@ require_project() {
     echo "$project"
 }
 
+# Name of the volume that covers <folder> (a PLATFORM_DIRS entry) for the
+# container <name>.
+platform_volume() {
+    echo "agent-sandbox-${1}-${2#.}"
+}
+
+# Create the named volume if it does not exist yet, owned by the agent user (a
+# new volume belongs to root, and nothing in the image is copied into a volume
+# mounted inside the project).
+ensure_agent_volume() {
+    docker volume inspect "$1" >/dev/null 2>&1 && return 0
+    docker volume create "$1" >/dev/null
+    docker run --rm --user root -v "$1:/v" --entrypoint chown \
+        "${IMAGE_NAME}:latest" agent:agent /v
+}
+
+# The services on a Docker network as "name:port ..." (compose service name, or
+# the container name; the ports the service listens on inside the network).
+network_services() {
+    local line name cname ports out="" p
+    while IFS='|' read -r name cname ports; do
+        [ -n "$cname" ] || continue
+        [ -n "$name" ] || name="$cname"
+        ports="$(printf '%s' "$ports" | tr ',' '\n' | sed -E 's/.*->//; s#/(tcp|udp)##; s/ //g' | sort -u | tr '\n' ' ')"
+        if [ -n "${ports// }" ]; then
+            for p in $ports; do out="${out:+$out }${name}:${p}"; done
+        else
+            out="${out:+$out }${name}"
+        fi
+    done <<< "$(docker ps --filter "network=$1" \
+        --format '{{.Label "com.docker.compose.service"}}|{{.Names}}|{{.Ports}}' 2>/dev/null)"
+    echo "$out"
+}
+
 # Everything both start paths share, from the parsed arguments. Refuses when
 # the project's container is already running, then sets:
 #   START_PROJECT     absolute project path
@@ -437,11 +548,55 @@ or work inside it: vm.sh exec ${START_PROJECT} <command>"
     CONTAINER_ARGS=(--rm --name "$START_NAME")
     CONTAINER_ARGS+=(-v "${START_PROJECT}:${START_PROJECT}" -w "$START_PROJECT")
     CONTAINER_ARGS+=(-v "${CONFIG_VOLUME}:/home/agent/.agent-config")
+    # Chromium (agent-browser) crashes on big pages with Docker's 64 MB /dev/shm.
+    CONTAINER_ARGS+=(--shm-size 1g)
     CONTAINER_ARGS+=(${DOCKER_SPEC_ARGS[@]+"${DOCKER_SPEC_ARGS[@]}"})
     local port
     for port in ${PARSED_PORTS[@]+"${PARSED_PORTS[@]}"}; do
         CONTAINER_ARGS+=(-p "$port")
     done
+
+    local dir markers marker volume platform=""
+    while IFS=: read -r dir markers; do
+        [ -n "$dir" ] || continue
+        if [ ! -e "$START_PROJECT/$dir" ]; then
+            local found=false list
+            IFS=',' read -ra list <<< "$markers"
+            for marker in ${list[@]+"${list[@]}"}; do
+                if [ -e "$START_PROJECT/$marker" ]; then found=true; fi
+            done
+            [ "$found" = true ] || continue
+        fi
+        volume="$(platform_volume "$START_NAME" "$dir")"
+        ensure_agent_volume "$volume"
+        CONTAINER_ARGS+=(--mount "type=volume,source=${volume},target=${START_PROJECT}/${dir}")
+        platform="${platform:+$platform }$dir"
+    done <<< "$PLATFORM_DIRS"
+
+    local services=""
+    if [ -n "$SPEC_NETWORK" ]; then
+        docker network inspect "$SPEC_NETWORK" >/dev/null 2>&1 \
+            || die "Docker network '${SPEC_NETWORK}' (HOST_NETWORK) does not exist.
+Start the services it belongs to first, e.g. docker compose up -d"
+        services="$(network_services "$SPEC_NETWORK")"
+        echo "Joining Docker network ${SPEC_NETWORK}${services:+: $services}"
+    fi
+
+    # What the agent should know about its surroundings; `sandbox-info` in the
+    # image prints it, and the image's AGENTS.md / CLAUDE.md point there.
+    local mounts="" tokens="" x
+    for x in ${SPEC_MOUNTS[@]+"${SPEC_MOUNTS[@]}"}; do
+        mounts="${mounts:+$mounts; }${x%%$mtab*}$([ "${x#*$mtab}" = ro ] && echo ' (read-only)')"
+    done
+    for x in ${SPEC_GIT_TOKENS[@]+"${SPEC_GIT_TOKENS[@]}"}; do
+        tokens="${tokens:+$tokens }${x%%$mtab*}"
+    done
+    local ports=""
+    for port in ${PARSED_PORTS[@]+"${PARSED_PORTS[@]}"}; do ports="${ports:+$ports }$port"; done
+    CONTAINER_ARGS+=(-e AGENT_SANDBOX=1 -e "AGENT_SANDBOX_PROJECT=${START_PROJECT}")
+    CONTAINER_ARGS+=(-e "AGENT_SANDBOX_MOUNTS=${mounts}" -e "AGENT_SANDBOX_PLATFORM_DIRS=${platform}")
+    CONTAINER_ARGS+=(-e "AGENT_SANDBOX_NETWORK=${SPEC_NETWORK}" -e "AGENT_SANDBOX_SERVICES=${services}")
+    CONTAINER_ARGS+=(-e "AGENT_SANDBOX_GIT_TOKENS=${tokens}" -e "AGENT_SANDBOX_PORTS=${ports}")
 }
 
 # Start a background container (bash, or the command after --).
@@ -519,6 +674,12 @@ cmd_rm() {
     name="$(container_name "$project")"
     echo "Removing container '${name}'"
     docker rm -f "$name" 2>/dev/null || true
+    # The project's own .venv / node_modules volumes: rebuildable, so they go too.
+    local dir markers
+    while IFS=: read -r dir markers; do
+        [ -n "$dir" ] || continue
+        docker volume rm "$(platform_volume "$name" "$dir")" >/dev/null 2>&1 || true
+    done <<< "$PLATFORM_DIRS"
 }
 
 cmd_config() {

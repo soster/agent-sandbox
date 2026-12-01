@@ -11,6 +11,7 @@ agent-sandbox/
 ├── Dockerfile           # Debian base + tools + agents, non-root "agent" user
 ├── vm.sh                # Wrapper script — all container lifecycle operations
 ├── seed/                # Optional starting content of a new config volume
+├── image/               # Copied into the image: AGENTS.md (agent instructions), sandbox-info
 ├── tests/vm-test.sh     # Unit tests for vm.sh (docker is stubbed, not needed)
 ├── .dockerignore        # Build context is only the Dockerfile and seed/
 ├── docs/                # Original design spec and implementation plan (historical)
@@ -28,7 +29,9 @@ a plain `docker run --rm`.
 - **Config volume:** the `agent-sandbox-config` named volume is mounted at
   `/home/agent/.agent-config`. Each agent is pointed into it by its own variable,
   set in the `Dockerfile`: `CLAUDE_CONFIG_DIR=…/claude` (holds `.claude.json`
-  too) and `PI_CODING_AGENT_DIR=…/pi`. No symlinks. Both directories exist in the
+  too) and `PI_CODING_AGENT_DIR=…/pi`. The one symlink, made in the image:
+  `~/.pi` → `…/pi-home`, for pi extensions that hard-code `~/.pi` (e.g.
+  pi-agent-browser-native's config and browser profile). Both directories exist in the
   image, owned by `agent`, so Docker seeds a new volume with them and that ownership.
 - **Volume seed:** the `Dockerfile` copies `seed/` to `/home/agent/.agent-config`,
   and Docker fills a new, empty volume from the image. So `seed/pi/settings.json`
@@ -61,6 +64,22 @@ a plain `docker run --rm`.
   link), keeps only folders with a `SKILL.md`, and each skill is bind-mounted
   read-only at every path in `SKILL_TARGETS`. Uses `--mount`, not `-v`, so a `:`
   in a host path cannot split the spec.
+- **Platform folders:** `.venv` and `node_modules` (`PLATFORM_DIRS`) are covered
+  inside the container by a per-project named volume (`platform_volume()`,
+  created and chowned to `agent` by `ensure_agent_volume()`), so Linux installs
+  never overwrite the host's. `cmd_rm` deletes them.
+- **Sandbox settings:** every `HOST_*` key goes through `sandbox_setting()`
+  (`-e` > `.env` > exported). `HOST_NETWORK` → `--network` (checked in
+  `prepare_start`, services listed by `network_services()`); `HOST_GIT_TOKENS`
+  → token file mounted read-only at `GIT_TOKEN_DIR/<host>` plus a git
+  credential helper via `GIT_CONFIG_*` (the token is never a variable).
+  `SANDBOX_<NAME>` sets `<NAME>` only in the container; `SPEC_ENV` holds each
+  variable once, with its winning value.
+- **Agent awareness:** `image/AGENTS.md` is copied to `/AGENTS.md` (pi reads
+  AGENTS.md from every parent dir) and linked as `/etc/claude-code/CLAUDE.md`
+  (Claude Code's managed instructions). `prepare_start` passes the container's
+  details as `AGENT_SANDBOX_*` variables; `image/sandbox-info` prints them. A new
+  capability that changes what the agent can or cannot do belongs in both.
 - **Container naming:** `container_name()` sanitizes the project path to a valid Docker name.
 
 ## Building and Testing
@@ -100,14 +119,21 @@ assert on the exact `docker run` arguments.
 - Image name and config volume controlled by `IMAGE_NAME` / `CONFIG_VOLUME` at top of file
 
 ### Dockerfile
-- Debian trixie-slim base; every version (base tag, Node, uv, gh, each agent) is
+- Debian trixie-slim base; every version (base tag, Node, uv, gh, agent-browser, each agent) is
   a pinned `ARG` at the top — never install an unpinned `latest`
 - Node and uv are copied from their official images (`node:<v>-trixie-slim`,
   `ghcr.io/astral-sh/uv:<v>`); Node needs `libatomic1` from apt
+- Browser: Debian's `chromium` (+ fonts) on every architecture, because Chrome for
+  Testing — `agent-browser install` — has no Linux ARM64 build.
+  `AGENT_BROWSER_EXECUTABLE_PATH=/usr/bin/chromium` points both agent-browser and
+  pi-agent-browser-native at it; `agent-browser` from npm with
+  `--allow-scripts=agent-browser` (its postinstall links the native binary).
+  Containers get `--shm-size 1g` (set in `prepare_start`) so Chromium does not
+  crash on big pages
 - gh comes from GitHub's apt repository, pinned with `gh=<version>`; Debian's
   own `gh` package is years behind
 - All apt installs in single `RUN` with cleanup
-- `.dockerignore` allows only `seed/` into the build context, so `.env` files
+- `.dockerignore` allows only `seed/` and `image/` into the build context, so `.env` files
   never reach the build; a new `COPY` source must be allowed there too
 - Claude Code via Anthropic's native installer as the `agent` user, pinned to
   `CLAUDE_CODE_VERSION`; the same `RUN` deletes the `~/.claude` it leaves behind

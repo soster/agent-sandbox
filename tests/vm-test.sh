@@ -21,7 +21,7 @@ trap cleanup EXIT
 
 TMPROOT="$(mktemp -d)"
 # The tests decide HOST_SKILLS themselves; the caller's shell must not leak in.
-unset HOST_SKILLS HOST_MOUNTS
+unset HOST_SKILLS HOST_MOUNTS HOST_NETWORK HOST_GIT_TOKENS
 
 fail() {
     TESTS_FAILED=$((TESTS_FAILED + 1))
@@ -166,8 +166,8 @@ assert_eq "CLI hosts precede .env hosts (first /etc/hosts match wins)" \
     "$(join_bar ${SPEC_HOSTS[@]+"${SPEC_HOSTS[@]}"})"
 spec_env="$(join_bar ${SPEC_ENV[@]+"${SPEC_ENV[@]}"})"
 assert_contains "keeps .env-only variables" "FILE_ONLY=yes" "$spec_env"
-assert_eq "CLI -e overrides .env (CLI emitted last)" \
-    "ANTHROPIC_API_KEY=from-file|FILE_ONLY=yes|ANTHROPIC_API_KEY=from-cli" "$spec_env"
+assert_eq "CLI -e overrides .env; each variable passed once" \
+    "FILE_ONLY=yes|ANTHROPIC_API_KEY=from-cli" "$spec_env"
 assert_not_contains "HOST_EXTRA_HOSTS never becomes a container env var" \
     "HOST_EXTRA_HOSTS" "$spec_env"
 
@@ -304,6 +304,71 @@ assert_eq "a missing folder is an error" "1" "$rc"
 assert_contains "and says which one" "not a directory: $EM/missing" "$out"
 parse_args "$EM/app"
 
+# --- SANDBOX_ variables, HOST_NETWORK, HOST_GIT_TOKENS -------------------
+
+echo "sandbox variables:"
+SBPROJ="$TMPROOT/sbproj"; mkdir -p "$SBPROJ"
+cat > "$SBPROJ/.env" <<'EOF'
+DATABASE_URL=postgres://u:p@localhost:5433/app
+SANDBOX_DATABASE_URL=postgres://u:p@db:5432/app
+PLAIN=1
+SANDBOX_ONLY_HERE=yes
+HOST_NETWORK=app_default
+EOF
+parse_args "$SBPROJ"
+build_container_spec "$SBPROJ"
+sb_env="$(join_bar ${SPEC_ENV[@]+"${SPEC_ENV[@]}"})"
+assert_contains "SANDBOX_X sets X in the sandbox" "DATABASE_URL=postgres://u:p@db:5432/app" "$sb_env"
+assert_not_contains "and replaces the host value" "localhost:5433" "$sb_env"
+assert_not_contains "SANDBOX_ keys are not passed as such" "SANDBOX_" "$sb_env"
+assert_contains "a SANDBOX_ key without a plain twin works too" "ONLY_HERE=yes" "$sb_env"
+assert_eq "each variable once" "1" "$(printf '%s\n' ${SPEC_ENV[@]+"${SPEC_ENV[@]}"} | grep -c '^DATABASE_URL=')"
+build_container_spec "$SBPROJ" "DATABASE_URL=from-cli"
+assert_contains "-e X beats .env's SANDBOX_X" "DATABASE_URL=from-cli" \
+    "$(join_bar ${SPEC_ENV[@]+"${SPEC_ENV[@]}"})"
+assert_eq "HOST_NETWORK from .env" "app_default" "$SPEC_NETWORK"
+assert_not_contains "HOST_NETWORK is not a container variable" "HOST_NETWORK" "$sb_env"
+render_docker_args
+assert_contains "joins the network" "--network|app_default" "$(join_bar "${DOCKER_SPEC_ARGS[@]}")"
+build_container_spec "$SBPROJ" "HOST_NETWORK="
+assert_eq "-e HOST_NETWORK= turns it off" "" "$SPEC_NETWORK"
+
+echo "git tokens:"
+TOK="$TMPROOT/tokens"; mkdir -p "$TOK"; echo "s3cret-token" > "$TOK/alstapp"; echo "other" > "$TOK/thoster"
+build_container_spec "$TMPROOT/no-such-project" "HOST_GIT_TOKENS=git.alstapp.de=$TOK/alstapp,git.thoster.net=$TOK/thoster"
+render_docker_args
+rendered="$(join_bar "${DOCKER_SPEC_ARGS[@]}")"
+assert_contains "mounts each token file read-only per host" \
+    "--mount|type=bind,source=$TOK/alstapp,target=/run/agent-sandbox/git-tokens/git.alstapp.de,readonly" "$rendered"
+assert_contains "configures a credential helper per host" \
+    "-e|GIT_CONFIG_KEY_1=credential.https://git.thoster.net.helper" "$rendered"
+assert_contains "the helper reads the mounted file" \
+    "tr -d '[:space:]' < /run/agent-sandbox/git-tokens/git.alstapp.de" "$rendered"
+assert_contains "counts the entries" "-e|GIT_CONFIG_COUNT=2" "$rendered"
+assert_not_contains "the token itself is never an argument" "s3cret-token" "$rendered"
+
+# The helper really works with git: run it the way git does.
+helper_value="$(printf '%s\n' "${DOCKER_SPEC_ARGS[@]}" | grep '^GIT_CONFIG_VALUE_0=' | cut -d= -f2-)"
+# (No system or global git config: the host's own helpers must not answer.)
+helper_out="$(printf 'protocol=https\nhost=git.alstapp.de\n\n' | GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=1 \
+    GIT_CONFIG_KEY_0="credential.https://git.alstapp.de.helper" \
+    GIT_CONFIG_VALUE_0="${helper_value//\/run\/agent-sandbox\/git-tokens\/git.alstapp.de/$TOK/alstapp}" \
+    git credential fill 2>/dev/null)"
+assert_contains "git gets the token as user name" "username=s3cret-token" "$helper_out"
+assert_contains "and x-oauth-basic as password" "password=x-oauth-basic" "$helper_out"
+
+echo 'HOST_GIT_TOKENS=git.example.org=../tokens/alstapp' > "$SBPROJ/.env"
+build_container_spec "$SBPROJ"
+assert_eq "a relative token path in .env is relative to the project" \
+    "git.example.org=$TOK/alstapp" "$(join_bar ${SPEC_GIT_TOKENS[@]+"${SPEC_GIT_TOKENS[@]}"} | tr '\t' '=' | sed 's#sbproj/\.\./##')"
+rc=0; out="$( (build_container_spec "$TMPROOT/no-such-project" "HOST_GIT_TOKENS=git.example.org=$TOK/missing") 2>&1)" || rc=$?
+assert_eq "a missing token file is an error" "1" "$rc"
+assert_contains "naming the host" "git token file for git.example.org not found" "$out"
+rc=0; out="$( (build_container_spec "$TMPROOT/no-such-project" "HOST_GIT_TOKENS=$TOK/alstapp") 2>&1)" || rc=$?
+assert_eq "an entry without host= is an error" "1" "$rc"
+rm "$SBPROJ/.env"
+
 # --- render_docker_args -------------------------------------------------
 
 echo "render_docker_args:"
@@ -343,9 +408,17 @@ assert_eq "a second positional argument fails" "1" "$rc"
 # one argument per line (so boundaries stay visible), separated by "--END--".
 DOCKER_CALLS="$TMPROOT/docker-calls"
 DOCKER_RUNNING=false
+DOCKER_VOLUME_EXISTS=true
+DOCKER_NETWORK_EXISTS=true
+DOCKER_PS_OUT=""
 docker() {
-    if [ "$1" = "inspect" ]; then echo "$DOCKER_RUNNING"; return 0; fi
+    case "$1 ${2:-}" in
+        "inspect "*)     echo "$DOCKER_RUNNING"; return 0 ;;
+        "network inspect") [ "$DOCKER_NETWORK_EXISTS" = true ]; return ;;
+        "ps "*)          printf '%s\n' "$DOCKER_PS_OUT"; return 0 ;;
+    esac
     printf '%s\n' "$@" "--END--" >> "$DOCKER_CALLS"
+    if [ "$1 ${2:-}" = "volume inspect" ]; then [ "$DOCKER_VOLUME_EXISTS" = true ]; return; fi
 }
 # The recorded `docker run` call, its arguments joined with '|'.
 last_run() {
@@ -369,6 +442,7 @@ assert_contains "attaches to the terminal and removes the container on exit" \
 assert_contains "mounts the project at its own path" "-v|$SPECPROJ:$SPECPROJ" "$run_line"
 assert_contains "uses the project path as working directory" "-w|$SPECPROJ" "$run_line"
 assert_contains "mounts the config volume" "-v|agent-sandbox-config:/home/agent/.agent-config" "$run_line"
+assert_contains "gives Chromium enough shared memory" "--shm-size|1g" "$run_line"
 assert_not_contains "no longer uses /workspace" "/workspace" "$run_line"
 assert_contains "passes the spec (dns, hosts, env)" "--dns|192.168.1.1" "$run_line"
 assert_contains "passes .env variables" "-e|FILE_ONLY=yes" "$run_line"
@@ -415,6 +489,57 @@ assert_eq "without -- it runs the image's default command" "agent-sandbox:latest
 cmd_run "$ODDPROJ" >/dev/null
 assert_contains "a path with spaces, '#' and ': ' stays one argument" \
     "-v|$ODDPROJ:$ODDPROJ" "$(last_run)"
+
+echo "platform folders (.venv, node_modules):"
+PYPROJ="$TMPROOT/pyproj"; mkdir -p "$PYPROJ"; touch "$PYPROJ/pyproject.toml"
+PYNAME="$(container_name "$PYPROJ")"
+DOCKER_VOLUME_EXISTS=false
+: > "$DOCKER_CALLS"
+cmd_run "$PYPROJ" >/dev/null
+calls="$(tr '\n' '|' < "$DOCKER_CALLS")"
+assert_contains "creates the project's .venv volume" "volume|create|agent-sandbox-$PYNAME-venv" "$calls"
+assert_contains "and hands it to the agent user" "--user|root|-v|agent-sandbox-$PYNAME-venv:/v|--entrypoint|chown|agent-sandbox:latest|agent:agent|/v" "$calls"
+assert_contains "mounts it over the project's .venv" \
+    "--mount|type=volume,source=agent-sandbox-$PYNAME-venv,target=$PYPROJ/.venv" "$(last_run)"
+assert_not_contains "no node_modules volume without package.json" "node_modules" "$(last_run)"
+assert_contains "tells the agent" "AGENT_SANDBOX_PLATFORM_DIRS=.venv" "$(last_run)"
+DOCKER_VOLUME_EXISTS=true
+: > "$DOCKER_CALLS"
+mkdir -p "$PYPROJ/node_modules"
+cmd_run "$PYPROJ" >/dev/null
+assert_not_contains "an existing volume is reused, not created" "volume|create" "$(tr '\n' '|' < "$DOCKER_CALLS")"
+assert_contains "an existing node_modules folder gets its volume too" \
+    "target=$PYPROJ/node_modules" "$(last_run)"
+: > "$DOCKER_CALLS"
+cmd_run "$SPECPROJ" >/dev/null
+assert_not_contains "a project without markers gets no volumes" "type=volume" "$(last_run)"
+: > "$DOCKER_CALLS"
+cmd_rm "$PYPROJ" >/dev/null
+calls="$(tr '\n' '|' < "$DOCKER_CALLS")"
+assert_contains "rm removes the .venv volume" "volume|rm|agent-sandbox-$PYNAME-venv" "$calls"
+assert_contains "and the node_modules volume" "volume|rm|agent-sandbox-$PYNAME-node_modules" "$calls"
+
+echo "network and sandbox info:"
+DOCKER_PS_OUT="db|kladde-db-1|127.0.0.1:5433->5432/tcp
+validator|kladde-validator-1|127.0.0.1:8081->8080/tcp
+|loose-container|"
+assert_eq "lists services by compose name with their inside ports" \
+    "db:5432 validator:8080 loose-container" "$(network_services kladde_default)"
+: > "$DOCKER_CALLS"
+cmd_run "$SPECPROJ" -e HOST_NETWORK=kladde_default -m "$EM/docs:ro" -p 8000:8000 >/dev/null
+run_line="$(last_run)"
+assert_contains "joins the network" "--network|kladde_default" "$run_line"
+assert_contains "names the reachable services" "AGENT_SANDBOX_SERVICES=db:5432 validator:8080 loose-container" "$run_line"
+assert_contains "marks the sandbox" "-e|AGENT_SANDBOX=1" "$run_line"
+assert_contains "names the project" "AGENT_SANDBOX_PROJECT=$SPECPROJ" "$run_line"
+assert_contains "lists extra folders" "AGENT_SANDBOX_MOUNTS=$EM_ABS/docs (read-only)" "$run_line"
+assert_contains "lists published ports" "AGENT_SANDBOX_PORTS=8000:8000" "$run_line"
+DOCKER_NETWORK_EXISTS=false
+rc=0; out="$( (cmd_run "$SPECPROJ" -e HOST_NETWORK=nope_default) 2>&1)" || rc=$?
+assert_eq "a missing network is an error" "1" "$rc"
+assert_contains "with a hint" "Docker network 'nope_default' (HOST_NETWORK) does not exist" "$out"
+DOCKER_NETWORK_EXISTS=true
+DOCKER_PS_OUT=""
 
 unset -f docker
 
