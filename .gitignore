@@ -6,5 +6,10 @@ Thumbs.db
 *.swp
 *.swo
 *~
-.vm/
 .env
+
+# Personal config volume seed (see seed/README.md); only examples are tracked
+/seed/**
+!/seed/**/
+!/seed/README.md
+!/seed/**/*.example.*

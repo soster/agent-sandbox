@@ -4,18 +4,22 @@ See [AGENTS.md](./AGENTS.md) for shared project context, architecture, and codin
 
 ## Claude Code Configuration
 
-- Your config lives at `~/.claude` (symlinked from `~/.agent-config/claude`).
-- Skills live at `~/.agents/skills` (symlinked from `~/.agent-config/agents-skills`).
-- Both are persisted via the `agent-sandbox-config` Docker volume.
+- Inside the sandbox, `CLAUDE_CONFIG_DIR=/home/agent/.agent-config/claude`: your
+  settings, skills (`skills/`), sessions and `.claude.json` all live there.
+- It is persisted via the `agent-sandbox-config` Docker volume, shared by all projects.
 
 ## When Modifying How Agents Are Launched
 
-- `claude`, `opencode` and `pi` share one code path: `run_agent()` in `vm.sh`,
-  driven by the `AGENTS` table at the top of the file. Change it once and all
-  three stay in parity — do not reintroduce per-agent copies.
-- `run_agent` uses `docker run -it` (not `docker compose up -d`) so the agent
-  stays attached to stdin/stdout.
+- `run`, `claude` and `pi` share one start path: `prepare_start()` in `vm.sh`.
+  The agents additionally share `run_agent()`, driven by the `AGENTS` table at
+  the top of the file. Change it once and everything stays in parity — do not
+  reintroduce per-agent or per-command copies.
+- `run_agent` uses `docker run -it --rm` so the agent stays attached to
+  stdin/stdout; `run` uses `docker run -d -it --rm`. There is no Compose.
 - Arguments after `--` are appended to the agent's own command line, so
   `./vm.sh claude <project> -- --model opus` works.
-- Adding a fourth harness = one line in `AGENTS` + an install in the
-  `Dockerfile` + a `link_config` line in `entrypoint.sh` if it needs config.
+- Extra mounts (`-m`, `HOST_MOUNTS`) reach an agent through the 4th `AGENTS`
+  column, its "allow this folder" flag, passed as `<flag>=<folder>`.
+- Adding another harness = one line in `AGENTS` + an install in the
+  `Dockerfile` + (if it has config) an `ENV` pointing its config directory into
+  `/home/agent/.agent-config/<name>`, created by the `mkdir -p` next to it.

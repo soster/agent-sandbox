@@ -1,0 +1,8 @@
+# Only the Dockerfile, seed/ and image/ are used by the build. Keep everything else,
+# above all .env files with credentials, out of the build context.
+*
+!seed/
+!image/
+seed/README.md
+seed/**/*.example.*
+seed/**/.DS_Store
