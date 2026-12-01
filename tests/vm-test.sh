@@ -21,7 +21,7 @@ trap cleanup EXIT
 
 TMPROOT="$(mktemp -d)"
 # The tests decide HOST_SKILLS themselves; the caller's shell must not leak in.
-unset HOST_SKILLS
+unset HOST_SKILLS HOST_MOUNTS
 
 fail() {
     TESTS_FAILED=$((TESTS_FAILED + 1))
@@ -251,6 +251,59 @@ assert_contains "expands a leading ~" "extra=" \
 warn="$(build_container_spec "$TMPROOT/no-such-project" "HOST_SKILLS=$SK/missing" 2>&1 >/dev/null)"
 assert_contains "warns about a missing folder" "HOST_SKILLS folder not found" "$warn"
 
+# --- extra mounts (-m / HOST_MOUNTS) ----------------------------------
+
+echo "extra mounts:"
+EM="$TMPROOT/em"
+mkdir -p "$EM/app" "$EM/lib" "$EM/docs" "$EM/sp ace"
+EM_ABS="$(cd "$EM" && pwd)"
+spec_mounts() { join_bar ${SPEC_MOUNTS[@]+"${SPEC_MOUNTS[@]}"} | tr '\t' '='; }
+
+parse_args "$EM/app" -m "$EM/lib" -m "$EM/docs:ro"
+assert_eq "parse_args collects repeated -m" "$EM/lib|$EM/docs:ro" \
+    "$(join_bar ${PARSED_MOUNTS[@]+"${PARSED_MOUNTS[@]}"})"
+build_container_spec "$EM_ABS/app"
+assert_eq "-m folders, read-write by default, :ro read-only" \
+    "$EM_ABS/lib=rw|$EM_ABS/docs=ro" "$(spec_mounts)"
+
+render_docker_args
+rendered="$(join_bar ${DOCKER_SPEC_ARGS[@]+"${DOCKER_SPEC_ARGS[@]}"})"
+assert_contains "mounts a folder at its own path" \
+    "--mount|type=bind,source=$EM_ABS/lib,target=$EM_ABS/lib" "$rendered"
+assert_contains "adds readonly for :ro" \
+    "--mount|type=bind,source=$EM_ABS/docs,target=$EM_ABS/docs,readonly" "$rendered"
+assert_not_contains "no readonly for read-write folders" "target=$EM_ABS/lib,readonly" "$rendered"
+
+parse_args "$EM/app" -m ../lib -m "$EM/lib/" -m "$EM/app"
+assert_eq "-m is relative to the current directory; duplicates and the project are skipped" \
+    "$EM_ABS/lib=rw" "$(cd "$EM/docs" && build_container_spec "$EM_ABS/app" && spec_mounts)"
+
+parse_args "$EM/app"
+echo 'HOST_MOUNTS=../lib,../docs:ro' > "$EM/app/.env"
+build_container_spec "$EM_ABS/app"
+assert_eq "HOST_MOUNTS in .env is relative to the project" \
+    "$EM_ABS/lib=rw|$EM_ABS/docs=ro" "$(cd / && build_container_spec "$EM_ABS/app" && spec_mounts)"
+assert_not_contains "HOST_MOUNTS never becomes a container env var" "HOST_MOUNTS" \
+    "$(join_bar ${SPEC_ENV[@]+"${SPEC_ENV[@]}"})"
+
+parse_args "$EM/app" -m "$EM/sp ace"
+build_container_spec "$EM_ABS/app" "HOST_MOUNTS="
+assert_eq "-m still applies when -e HOST_MOUNTS= clears the setting" \
+    "$EM_ABS/sp ace=rw" "$(spec_mounts)"
+rm "$EM/app/.env"
+
+HOME_SAVE="$HOME"; HOME="$EM"
+parse_args "$EM/app" -m "~/lib:ro"
+build_container_spec "$EM_ABS/app"
+HOME="$HOME_SAVE"
+assert_eq "expands a leading ~" "$EM_ABS/lib=ro" "$(spec_mounts)"
+
+parse_args "$EM/app" -m "$EM/missing"
+rc=0; out="$( (build_container_spec "$EM_ABS/app") 2>&1)" || rc=$?
+assert_eq "a missing folder is an error" "1" "$rc"
+assert_contains "and says which one" "not a directory: $EM/missing" "$out"
+parse_args "$EM/app"
+
 # --- render_docker_args -------------------------------------------------
 
 echo "render_docker_args:"
@@ -323,6 +376,18 @@ assert_contains "passes CLI variables" "-e|CLI=1" "$run_line"
 assert_contains "publishes ports" "-p|3000:3000" "$run_line"
 assert_contains "runs the agent with its arguments, boundaries intact" \
     "agent-sandbox:latest|claude|--model|opus 5" "$run_line"
+
+: > "$DOCKER_CALLS"
+run_agent claude "$SPECPROJ" -m "$EM/lib" -m "$EM/docs:ro" -- --model x >/dev/null
+assert_contains "claude gets --add-dir=<folder> per extra mount (one argument, so a prompt after -- is not swallowed)" \
+    "agent-sandbox:latest|claude|--add-dir=$EM_ABS/lib|--add-dir=$EM_ABS/docs|--model|x" "$(last_run)"
+: > "$DOCKER_CALLS"
+run_agent pi "$SPECPROJ" -m "$EM/lib" >/dev/null
+assert_contains "pi gets the mount but no flag" "agent-sandbox:latest|pi" "$(last_run)"
+assert_not_contains "pi gets no --add-dir" "--add-dir" "$(last_run)"
+: > "$DOCKER_CALLS"
+cmd_run "$SPECPROJ" -m "$EM/lib" >/dev/null
+assert_contains "run mounts extra folders too" "target=$EM_ABS/lib" "$(last_run)"
 
 DOCKER_RUNNING=true
 : > "$DOCKER_CALLS"

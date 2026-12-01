@@ -88,6 +88,11 @@ ENV CLAUDE_CONFIG_DIR=/home/agent/.agent-config/claude \
 # root. pi also reads ~/.agents/skills.
 RUN mkdir -p "$CLAUDE_CONFIG_DIR/skills" "$PI_CODING_AGENT_DIR" /home/agent/.agents/skills
 
+# Personal starting config for a new volume, e.g. seed/pi/settings.json with
+# the pi packages to install (see seed/README.md). .dockerignore leaves out the
+# examples, so with no personal files this copies nothing.
+COPY --chown=agent:agent seed/ /home/agent/.agent-config/
+
 # Pinned agents only change on a rebuild: updates done inside a container
 # would be lost with it. Update by bumping the versions above.
 ENV DISABLE_AUTOUPDATER=1

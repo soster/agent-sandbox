@@ -18,6 +18,8 @@ See [AGENTS.md](./AGENTS.md) for shared project context, architecture, and codin
   stdin/stdout; `run` uses `docker run -d -it --rm`. There is no Compose.
 - Arguments after `--` are appended to the agent's own command line, so
   `./vm.sh claude <project> -- --model opus` works.
+- Extra mounts (`-m`, `HOST_MOUNTS`) reach an agent through the 4th `AGENTS`
+  column, its "allow this folder" flag, passed as `<flag>=<folder>`.
 - Adding another harness = one line in `AGENTS` + an install in the
   `Dockerfile` + (if it has config) an `ENV` pointing its config directory into
   `/home/agent/.agent-config/<name>`, created by the `mkdir -p` next to it.

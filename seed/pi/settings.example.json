@@ -1,0 +1,7 @@
+{
+  "defaultProvider": "anthropic",
+  "defaultModel": "claude-sonnet-5-5",
+  "packages": [
+    "npm:@tintinweb/pi-subagents@0.26.3"
+  ]
+}

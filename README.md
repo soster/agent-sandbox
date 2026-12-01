@@ -126,6 +126,25 @@ Everything after `--` goes to the agent verbatim, so any of its own flags work:
 
 Each project gets its own container with a unique name derived from the project path. Starting a project whose container is already running is refused; use `vm.sh exec` to work inside it, or `vm.sh stop` first.
 
+### Working with several repos
+
+Mount more folders next to the project with `-m` (repeatable); add `:ro` to make one read-only:
+
+```bash
+./vm.sh claude ~/git/app -m ~/git/shared-lib -m ~/git/docs:ro
+```
+
+or keep the list in the project's `.env` (relative paths are relative to the project):
+
+```
+HOST_MOUNTS=../shared-lib,../docs:ro
+```
+
+- Each folder is mounted at **its own path**, like the project, so relative references between repos (`../shared-lib`, a `"file:../shared-lib"` dependency) work exactly as on your machine. Folders you don't list stay invisible.
+- The project stays in charge: container name, session history and `.env` come from it.
+- Claude Code only edits freely inside its working directory, so `vm.sh claude` passes `--add-dir=<folder>` for every extra folder. pi needs nothing.
+- `-m` flags add to `HOST_MOUNTS`; `HOST_MOUNTS` follows the same precedence as `HOST_SKILLS` (`-e` beats `.env` beats an exported value). A folder that does not exist is an error.
+
 ## Typical Workflow
 
 ```bash
@@ -191,31 +210,46 @@ Then just run:
 
 [pi](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) is installed in the image. `PI_CODING_AGENT_DIR` points it at `~/.agent-config/pi` in the config volume, where it keeps settings, credentials, installed packages, skills and sessions. It is **isolated from your host `~/.pi`** and persists across containers.
 
-A fresh config volume has no pi settings, and pi defaults to the `google` provider. On the first run, either pick a provider on the command line:
+### Always the same provider and packages
+
+Put your pi settings into `seed/pi/settings.json` in this repo and rebuild the image. Every **new** config volume then starts with them, and pi installs the listed packages on its first start:
+
+```bash
+cp seed/pi/settings.example.json seed/pi/settings.json   # then edit it
+docker build -t agent-sandbox:latest .
+```
+
+```json
+{
+  "defaultProvider": "anthropic",
+  "defaultModel": "claude-sonnet-5-5",
+  "packages": [
+    "npm:@tintinweb/pi-subagents@0.26.3"
+  ]
+}
+```
+
+- Pin versions (`npm:name@1.2.3`, or a git tag) to always get the same ones.
+- `seed/pi/settings.json` is gitignored, so the list stays yours. Don't put keys in it; it is baked into the image.
+- An existing volume is never overwritten: what you install or change inside the sandbox is kept. To apply a changed seed, edit `~/.agent-config/pi/settings.json` in `./vm.sh config`, or start over with `docker volume rm agent-sandbox-config`. See [`seed/README.md`](seed/README.md).
+
+Without a seed, a fresh volume has no pi settings and pi defaults to the `google` provider. Pick one on the command line, or run `/login` inside pi to store a key in `~/.agent-config/pi/auth.json`:
 
 ```bash
 ./vm.sh pi ~/git/my-project -- --provider anthropic
 ```
 
-or run `/login` inside pi to store a key in `~/.agent-config/pi/auth.json`. Either way, write the choice into `~/.agent-config/pi/settings.json` once and later runs need no flags:
-
-```bash
-./vm.sh config
-cat > ~/.agent-config/pi/settings.json <<'EOF'
-{
-  "defaultProvider": "anthropic",
-  "defaultModel": "claude-sonnet-5"
-}
-EOF
-```
-
 API keys are picked up from the environment, so a project `.env` containing `ANTHROPIC_API_KEY=...` is enough to authenticate.
 
-Installing pi packages works normally and persists, because pi's package folder lives in the volume:
+### Installing packages by hand
+
+Packages you install inside the sandbox persist for all projects, because pi's settings and package folder live in the volume. pi reinstalls a listed package that is missing on its next start:
 
 ```bash
-./vm.sh pi ~/git/my-project -- install npm:@tintinweb/pi-subagents
+./vm.sh pi ~/git/my-project -- install npm:@tintinweb/pi-subagents@0.26.3
 ```
+
+For packages only one project needs, install with `-l`: pi writes them to `<project>/.pi/settings.json`, which you can commit, and installs them once you trust the project.
 
 To point pi at a local inference server, combine `HOST_EXTRA_HOSTS` with pi's `llamaServerUrl` / provider settings — see [Connecting to Local AI Providers](#connecting-to-local-ai-providers).
 
@@ -225,7 +259,9 @@ To point pi at a local inference server, combine `HOST_EXTRA_HOSTS` with pi's `l
 agent-sandbox/
 ├── Dockerfile              # Base image: Debian + tools + agents, all versions pinned
 ├── vm.sh                   # Wrapper script for all operations
+├── seed/                   # Optional starting config for a new volume (see seed/README.md)
 ├── tests/vm-test.sh        # Unit tests for vm.sh (no Docker needed)
+├── .dockerignore           # Build context = Dockerfile + seed/ only
 └── .gitignore
 ```
 
@@ -300,7 +336,7 @@ export HOST_SKILLS=~/.agents/skills
 
 ## Testing
 
-`tests/vm-test.sh` unit-tests the `vm.sh` helpers — `.env` parsing, CLI/`.env` precedence, DNS filtering, `HOST_EXTRA_HOSTS` and `HOST_SKILLS` handling, argument parsing and the exact `docker run` arguments of `run` and the agent commands. It sources `vm.sh` (which only dispatches when executed directly) and replaces `docker` with a stub, so it needs no Docker:
+`tests/vm-test.sh` unit-tests the `vm.sh` helpers — `.env` parsing, CLI/`.env` precedence, DNS filtering, `HOST_EXTRA_HOSTS`, `HOST_SKILLS` and `HOST_MOUNTS`/`-m` handling, argument parsing and the exact `docker run` arguments of `run` and the agent commands. It sources `vm.sh` (which only dispatches when executed directly) and replaces `docker` with a stub, so it needs no Docker:
 
 ```bash
 ./tests/vm-test.sh
@@ -387,7 +423,7 @@ Colima doesn't share `/tmp` with the VM by default, and on Docker Desktop folder
 
 **pi starts with the wrong provider**
 
-A fresh config volume has no `~/.agent-config/pi/settings.json`, so pi falls back to its `google` default. Pass `-- --provider <name>` or write a settings file — see [Running pi](#running-pi).
+A fresh config volume has no `~/.agent-config/pi/settings.json`, so pi falls back to its `google` default. Pass `-- --provider <name>`, or set it once in `seed/pi/settings.json` — see [Running pi](#running-pi).
 
 **pi / Claude Code exit immediately**
 

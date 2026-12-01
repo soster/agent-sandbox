@@ -9,11 +9,13 @@ RESOLV_CONF="${RESOLV_CONF:-/etc/resolv.conf}"
 # Claude Code reads $CLAUDE_CONFIG_DIR/skills.
 SKILL_TARGETS="/home/agent/.agents/skills /home/agent/.agent-config/claude/skills"
 # Keys that configure the sandbox itself; never passed into the container.
-SANDBOX_KEYS="HOST_EXTRA_HOSTS|HOST_SKILLS"
+SANDBOX_KEYS="HOST_EXTRA_HOSTS|HOST_SKILLS|HOST_MOUNTS"
 
-# Agents runnable as a subcommand: <subcommand>:<binary>:<label>
-AGENTS="claude:claude:Claude Code
-pi:pi:pi"
+# Agents runnable as a subcommand: <subcommand>:<binary>:<label>:<dir flag>
+# <dir flag> is the agent's option for allowing work in another folder; vm.sh
+# passes it once per extra mount (-m / HOST_MOUNTS). Empty: no such option.
+AGENTS="claude:claude:Claude Code:--add-dir
+pi:pi:pi:"
 
 usage() {
     cat <<EOF
@@ -44,6 +46,9 @@ directory, so agents keep each project's sessions and memory apart.
 Options:
   -p host:container   Map port (can be repeated)
   -e KEY=VALUE        Set environment variable (can be repeated)
+  -m folder[:ro]      Also mount another folder (e.g. a second repo) at its own
+                      path; :ro for read-only. Can be repeated. Claude Code gets
+                      --add-dir for it. Also HOST_MOUNTS=a,b:ro in .env
   -e HOST_SKILLS=dir  Share the skills in these host folders read-only
                       (comma-separated; also from .env or an exported variable)
   -- <args>           Arguments passed to the agent, or the command to run
@@ -53,6 +58,7 @@ Examples:
   vm.sh run ~/git/my-app -p 3000:3000
   vm.sh pi ~/git/my-app -- --provider anthropic
   vm.sh claude ~/git/my-app -e ANTHROPIC_API_KEY=sk-ant-...
+  vm.sh claude ~/git/my-app -m ~/git/shared-lib -m ~/git/docs:ro
 EOF
     exit 1
 }
@@ -68,6 +74,20 @@ agent_binary() {
 
 agent_label() {
     echo "$AGENTS" | awk -F: -v a="$1" '$1 == a {print $3}'
+}
+
+agent_dir_flag() {
+    echo "$AGENTS" | awk -F: -v a="$1" '$1 == a {print $4}'
+}
+
+# The path with a leading ~ replaced by $HOME (for values from .env and -e,
+# which no shell has expanded).
+expand_home() {
+    case "$1" in
+        "~")   echo "$HOME" ;;
+        "~/"*) echo "$HOME/${1#\~/}" ;;
+        *)     echo "$1" ;;
+    esac
 }
 
 container_name() {
@@ -156,6 +176,29 @@ host_skill_dirs() {
     done
 }
 
+# Append one extra folder to SPEC_MOUNTS[] as "path<TAB>ro|rw". The folder is
+# mounted at its own path, like the project, so relative paths between repos
+# (../shared-lib) work as on the host. Duplicates and the project itself are
+# skipped; a missing folder is an error, since it was asked for explicitly.
+# Usage: add_extra_mount <path[:ro|:rw]> <base for a relative path> <project>
+add_extra_mount() {
+    local spec="$1" base="$2" project="$3" mode=rw path x tab=$'\t'
+    case "$spec" in
+        *:ro) mode=ro; spec="${spec%:ro}" ;;
+        *:rw) spec="${spec%:rw}" ;;
+    esac
+    spec="$(expand_home "$spec")"
+    [[ "$spec" = /* ]] || spec="$base/$spec"
+    [ -d "$spec" ] || die "extra mount is not a directory: $spec"
+    path="$(CDPATH='' cd -- "$spec" && pwd)"
+    case "$path" in *,*) die "extra mount path contains a comma: $path" ;; esac
+    [ "$path" != "$project" ] || return 0
+    for x in ${SPEC_MOUNTS[@]+"${SPEC_MOUNTS[@]}"}; do
+        [ "${x%%$tab*}" != "$path" ] || return 0
+    done
+    SPEC_MOUNTS+=("${path}${tab}${mode}")
+}
+
 # Resolve everything a container needs from the host, the project's .env file
 # and CLI -e flags into three arrays.
 #
@@ -163,6 +206,7 @@ host_skill_dirs() {
 #   SPEC_HOSTS[]  host:ip entries for /etc/hosts
 #   SPEC_ENV[]    KEY=VALUE variables for the container
 #   SPEC_SKILLS[] "name<TAB>host path" of each host skill to mount read-only
+#   SPEC_MOUNTS[] "path<TAB>ro|rw" of each extra folder (other repos)
 #
 # Precedence: .env values are emitted first and CLI -e values last, so the CLI
 # wins (later -e flags override earlier ones). Extra hosts are ordered the other
@@ -173,6 +217,10 @@ host_skill_dirs() {
 # shell enables it everywhere); an empty value turns it off. When two folders
 # hold a skill of the same name, the first folder wins.
 #
+# Extra folders come from every -m flag (PARSED_MOUNTS[], relative to the
+# current directory) plus HOST_MOUNTS, which follows the same precedence as
+# HOST_SKILLS; a relative path in .env is relative to the project.
+#
 # Usage: build_container_spec <project> [KEY=VALUE...]
 build_container_spec() {
     local project="$1"
@@ -181,6 +229,7 @@ build_container_spec() {
     SPEC_HOSTS=()
     SPEC_ENV=()
     SPEC_SKILLS=()
+    SPEC_MOUNTS=()
 
     local line
     while IFS= read -r line; do
@@ -215,10 +264,7 @@ build_container_spec() {
     IFS=',' read -ra skill_dirs <<< "$skills"
     for dir in ${skill_dirs[@]+"${skill_dirs[@]}"}; do
         [ -n "$dir" ] || continue
-        case "$dir" in
-            "~")   dir="$HOME" ;;
-            "~/"*) dir="$HOME/${dir#\~/}" ;;
-        esac
+        dir="$(expand_home "$dir")"
         if [ ! -d "$dir" ]; then
             echo "Warning: HOST_SKILLS folder not found, skipped: $dir" >&2
             continue
@@ -233,6 +279,23 @@ build_container_spec() {
             seen="${seen}${name}"$'\n'
             SPEC_SKILLS+=("${name}"$'\t'"${real}")
         done <<< "$(host_skill_dirs "$dir")"
+    done
+
+    for entry in ${PARSED_MOUNTS[@]+"${PARSED_MOUNTS[@]}"}; do
+        add_extra_mount "$entry" "$(pwd)" "$project"
+    done
+    local mounts="${HOST_MOUNTS:-}" mounts_base mount_list
+    mounts_base="$(pwd)"
+    if env_has HOST_MOUNTS "$cli_env"; then
+        mounts="$(env_get HOST_MOUNTS "$cli_env")"
+    elif env_has HOST_MOUNTS "$file_env"; then
+        mounts="$(env_get HOST_MOUNTS "$file_env")"
+        mounts_base="$project"
+    fi
+    IFS=',' read -ra mount_list <<< "$mounts"
+    for entry in ${mount_list[@]+"${mount_list[@]}"}; do
+        [ -n "$entry" ] || continue
+        add_extra_mount "$entry" "$mounts_base" "$project"
     done
 
     # The SANDBOX_KEYS configure the sandbox itself; they are consumed above
@@ -253,10 +316,20 @@ render_docker_args() {
     for x in ${SPEC_DNS[@]+"${SPEC_DNS[@]}"};   do DOCKER_SPEC_ARGS+=(--dns "$x"); done
     for x in ${SPEC_HOSTS[@]+"${SPEC_HOSTS[@]}"}; do DOCKER_SPEC_ARGS+=(--add-host "$x"); done
     for x in ${SPEC_ENV[@]+"${SPEC_ENV[@]}"};   do DOCKER_SPEC_ARGS+=(-e "$x"); done
+    local tab=$'\t'
+
+    local path mode arg
+    for x in ${SPEC_MOUNTS[@]+"${SPEC_MOUNTS[@]}"}; do
+        path="${x%%$tab*}"
+        mode="${x#*$tab}"
+        arg="type=bind,source=${path},target=${path}"
+        if [ "$mode" = ro ]; then arg="${arg},readonly"; fi
+        DOCKER_SPEC_ARGS+=(--mount "$arg")
+    done
 
     # Each host skill read-only at every place an agent looks for skills.
     # --mount rather than -v, so a ':' in the host path cannot split it.
-    local tab=$'\t' name src target
+    local name src target
     for x in ${SPEC_SKILLS[@]+"${SPEC_SKILLS[@]}"}; do
         name="${x%%$tab*}"
         src="${x#*$tab}"
@@ -270,11 +343,13 @@ render_docker_args() {
 #   PARSED_PROJECT  project path
 #   PARSED_PORTS[]  -p values
 #   PARSED_ENV[]    -e values
+#   PARSED_MOUNTS[] -m values
 #   PARSED_CMD[]    everything after --
 parse_args() {
     PARSED_PROJECT=""
     PARSED_PORTS=()
     PARSED_ENV=()
+    PARSED_MOUNTS=()
     PARSED_CMD=()
     local saw_double_dash=false
 
@@ -294,6 +369,11 @@ parse_args() {
                 shift
                 [ $# -gt 0 ] || die "-e requires a KEY=VALUE argument"
                 PARSED_ENV+=("$1")
+                ;;
+            -m)
+                shift
+                [ $# -gt 0 ] || die "-m requires a folder argument"
+                PARSED_MOUNTS+=("$1")
                 ;;
             --)
                 saw_double_dash=true
@@ -345,6 +425,14 @@ or work inside it: vm.sh exec ${START_PROJECT} <command>"
         for x in "${SPEC_SKILLS[@]}"; do names="${names:+$names, }${x%%$tab*}"; done
         echo "Sharing ${#SPEC_SKILLS[@]} host skills (read-only): ${names}"
     fi
+    local m mtab=$'\t'
+    for m in ${SPEC_MOUNTS[@]+"${SPEC_MOUNTS[@]}"}; do
+        if [ "${m#*$mtab}" = ro ]; then
+            echo "Also mounting ${m%%$mtab*} (read-only)"
+        else
+            echo "Also mounting ${m%%$mtab*}"
+        fi
+    done
 
     CONTAINER_ARGS=(--rm --name "$START_NAME")
     CONTAINER_ARGS+=(-v "${START_PROJECT}:${START_PROJECT}" -w "$START_PROJECT")
@@ -379,9 +467,21 @@ run_agent() {
     parse_args "$@"
     prepare_start
 
+    # Let the agent work in the extra folders, if it restricts that.
+    local dir_flag agent_args=() m tab=$'\t'
+    dir_flag="$(agent_dir_flag "$agent")"
+    if [ -n "$dir_flag" ]; then
+        for m in ${SPEC_MOUNTS[@]+"${SPEC_MOUNTS[@]}"}; do
+            # --flag=value: Claude's --add-dir takes several values, so a
+            # separate value would also swallow a prompt passed after --.
+            agent_args+=("${dir_flag}=${m%%$tab*}")
+        done
+    fi
+
     echo "Starting $(agent_label "$agent") in container '${START_NAME}' for project '${START_PROJECT}'"
     docker run -it "${CONTAINER_ARGS[@]}" "${IMAGE_NAME}:latest" \
-        "$(agent_binary "$agent")" ${PARSED_CMD[@]+"${PARSED_CMD[@]}"}
+        "$(agent_binary "$agent")" ${agent_args[@]+"${agent_args[@]}"} \
+        ${PARSED_CMD[@]+"${PARSED_CMD[@]}"}
 }
 
 cmd_exec() {

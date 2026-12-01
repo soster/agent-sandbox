@@ -10,7 +10,9 @@ A Docker-based sandboxed environment for running AI coding agents (Claude Code, 
 agent-sandbox/
 ├── Dockerfile           # Debian base + tools + agents, non-root "agent" user
 ├── vm.sh                # Wrapper script — all container lifecycle operations
+├── seed/                # Optional starting content of a new config volume
 ├── tests/vm-test.sh     # Unit tests for vm.sh (docker is stubbed, not needed)
+├── .dockerignore        # Build context is only the Dockerfile and seed/
 ├── docs/                # Original design spec and implementation plan (historical)
 └── .gitignore
 ```
@@ -28,19 +30,33 @@ a plain `docker run --rm`.
   set in the `Dockerfile`: `CLAUDE_CONFIG_DIR=…/claude` (holds `.claude.json`
   too) and `PI_CODING_AGENT_DIR=…/pi`. No symlinks. Both directories exist in the
   image, owned by `agent`, so Docker seeds a new volume with them and that ownership.
+- **Volume seed:** the `Dockerfile` copies `seed/` to `/home/agent/.agent-config`,
+  and Docker fills a new, empty volume from the image. So `seed/pi/settings.json`
+  (pi `packages`, default provider/model) becomes the start of every new volume;
+  pi installs the listed packages on first start. Personal seed files are
+  gitignored, only `*.example.*` and `seed/README.md` are tracked (and excluded
+  from the image by `.dockerignore`). Existing volumes are never touched. Never
+  put credentials in `seed/`: it is baked into the image.
 - **One start path:** `prepare_start()` does everything `run` and the agent
   subcommands share — validate the project, refuse if its container is running,
   build the spec, assemble `CONTAINER_ARGS`. `cmd_run` adds `-d -it` and the
   optional command; `run_agent` adds `-it` and the agent binary.
 - **Agent subcommands:** `claude` and `pi` both route through `run_agent()`. The
-  `AGENTS` table at the top of `vm.sh` maps subcommand → binary → label.
+  `AGENTS` table at the top of `vm.sh` maps subcommand → binary → label → dir flag.
+  The dir flag (`--add-dir` for Claude, empty for pi) is passed as
+  `<flag>=<folder>` once per extra mount; always the `=` form, because Claude's
+  `--add-dir` is variadic and would swallow a prompt passed after `--`.
+- **Extra mounts (`-m`, `HOST_MOUNTS`):** other repos, mounted at their own host
+  path (`add_extra_mount()` → `SPEC_MOUNTS`), read-write or `:ro`. `-m` paths are
+  relative to the current directory, `.env` paths to the project. A missing
+  folder is an error (`die`), unlike a missing `HOST_SKILLS` folder (warning).
 - **Container spec:** `build_container_spec()` resolves host DNS, `HOST_EXTRA_HOSTS`
   and `.env`/`-e` variables into `SPEC_DNS`/`SPEC_HOSTS`/`SPEC_ENV`;
   `render_docker_args()` turns them into flags. Never duplicate that resolution
   logic — extend the spec instead.
 - **Host skills (`HOST_SKILLS`):** opt-in, comma-separated host folders. Like
   `HOST_EXTRA_HOSTS` it configures the sandbox and is never passed in as a
-  variable (both are listed in `SANDBOX_KEYS`). `host_skill_dirs()` follows each
+  variable (all such keys are listed in `SANDBOX_KEYS`). `host_skill_dirs()` follows each
   entry's symlinks to the real folder (Docker would mount a link as a dangling
   link), keeps only folders with a `SKILL.md`, and each skill is bind-mounted
   read-only at every path in `SKILL_TARGETS`. Uses `--mount`, not `-v`, so a `:`
@@ -91,6 +107,8 @@ assert on the exact `docker run` arguments.
 - gh comes from GitHub's apt repository, pinned with `gh=<version>`; Debian's
   own `gh` package is years behind
 - All apt installs in single `RUN` with cleanup
+- `.dockerignore` allows only `seed/` into the build context, so `.env` files
+  never reach the build; a new `COPY` source must be allowed there too
 - Claude Code via Anthropic's native installer as the `agent` user, pinned to
   `CLAUDE_CODE_VERSION`; the same `RUN` deletes the `~/.claude` it leaves behind
   (config belongs in the volume)
