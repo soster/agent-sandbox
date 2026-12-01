@@ -1,9 +1,24 @@
-FROM debian:bookworm-slim
+# Versions are pinned so every build produces the same image. To update, bump
+# the value here (or pass --build-arg NAME=version) and rebuild.
+ARG DEBIAN_TAG=trixie-20261123-slim
+ARG NODE_VERSION=26.14.0
+ARG UV_VERSION=0.13.10
+
+# Node and uv come from their official images (multi-arch, exact version).
+FROM node:${NODE_VERSION}-trixie-slim AS node
+FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
+
+FROM debian:${DEBIAN_TAG}
+
+ARG GH_VERSION=2.106.0
+ARG CLAUDE_CODE_VERSION=2.1.333
+ARG PI_VERSION=1.7.0
 
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bash \
+    build-essential \
     curl \
     wget \
     git \
@@ -20,31 +35,62 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3-venv \
     ca-certificates \
     gnupg \
+    libatomic1 \
     && rm -rf /var/lib/apt/lists/*
 
-RUN curl -fsSL https://deb.nodesource.com/setup_lts.x | bash - \
-    && apt-get install -y nodejs \
+# GitHub CLI from GitHub's apt repository (Debian's own package is years old).
+RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+        -o /usr/share/keyrings/githubcli-archive-keyring.gpg \
+    && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
+        > /etc/apt/sources.list.d/github-cli.list \
+    && apt-get update && apt-get install -y --no-install-recommends "gh=${GH_VERSION}" \
     && rm -rf /var/lib/apt/lists/*
 
-# pi requires Node >= 22.19; the NodeSource LTS line above satisfies that.
-RUN npm install -g @anthropic-ai/claude-code \
-    && npm install -g opencode-ai \
-    && npm install -g @earendil-works/pi-coding-agent
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
 
-RUN git config --global user.email "agent@agent-sandbox.local" \
-    && git config --global user.name "Agent"
+COPY --from=uv /uv /uvx /usr/local/bin/
+
+# pi requires Node >= 22.19.
+RUN npm install -g "@earendil-works/pi-coding-agent@${PI_VERSION}" \
+    && npm cache clean --force
+
+# --system so the identity applies to the agent user (a --global set here,
+# while still root, would land in /root/.gitconfig).
+RUN git config --system user.email "agent@agent-sandbox.local" \
+    && git config --system user.name "Agent"
 
 RUN groupadd -g 1000 agent \
     && useradd -m -u 1000 -g agent -s /bin/bash agent \
     && echo "agent ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/agent
 
-RUN mkdir -p /workspace && chown -R agent:agent /workspace
-
-COPY entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN chmod +x /usr/local/bin/entrypoint.sh
-
 USER agent
-WORKDIR /workspace
 
-ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+# Claude Code via Anthropic's native installer, as the agent user, at the
+# pinned version (the installer verifies the binary's checksum). It lands in
+# ~/.local/bin and ~/.local/share/claude, which are part of the image. The
+# config the installer writes is dropped: config lives in the volume.
+RUN curl -fsSL https://claude.ai/install.sh | bash -s "${CLAUDE_CODE_VERSION}" \
+    && rm -rf /home/agent/.claude /home/agent/.claude.json
+ENV PATH="/home/agent/.local/bin:${PATH}"
+
+# All agent config lives in the agent-sandbox-config volume, mounted at
+# /home/agent/.agent-config. Each agent is pointed at its subdirectory by its
+# own variable, so nothing needs symlinking. The directories exist in the
+# image, owned by agent, so Docker seeds a new volume with them and with that
+# ownership.
+ENV CLAUDE_CONFIG_DIR=/home/agent/.agent-config/claude \
+    PI_CODING_AGENT_DIR=/home/agent/.agent-config/pi
+# The skills folders are created here, owned by agent, because vm.sh may mount
+# host skills into them (HOST_SKILLS) and Docker would otherwise create them as
+# root. pi also reads ~/.agents/skills.
+RUN mkdir -p "$CLAUDE_CONFIG_DIR/skills" "$PI_CODING_AGENT_DIR" /home/agent/.agents/skills
+
+# Pinned agents only change on a rebuild: updates done inside a container
+# would be lost with it. Update by bumping the versions above.
+ENV DISABLE_AUTOUPDATER=1
+
+WORKDIR /home/agent
 CMD ["bash"]

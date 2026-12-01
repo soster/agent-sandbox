@@ -20,6 +20,8 @@ cleanup() { [ -n "$TMPROOT" ] && rm -rf "$TMPROOT"; }
 trap cleanup EXIT
 
 TMPROOT="$(mktemp -d)"
+# The tests decide HOST_SKILLS themselves; the caller's shell must not leak in.
+unset HOST_SKILLS
 
 fail() {
     TESTS_FAILED=$((TESTS_FAILED + 1))
@@ -71,6 +73,24 @@ assert_eq "collapses runs of separators" \
     "a_b" "$(container_name '/a//b/')"
 assert_eq "replaces characters docker rejects" \
     "proj_v1_2" "$(container_name 'proj v1.2')"
+
+# --- resolve_project ----------------------------------------------------
+
+echo "resolve_project:"
+RPROJ="$TMPROOT/rp/proj"
+mkdir -p "$RPROJ" "$TMPROOT/rp/other"
+ODDPROJ="$TMPROOT/odd #1: proj"
+mkdir -p "$ODDPROJ"
+RPROJ_ABS="$(cd "$RPROJ" && pwd)"
+assert_eq "keeps an absolute path"          "$RPROJ_ABS" "$(resolve_project "$RPROJ")"
+assert_eq "drops a trailing slash"          "$RPROJ_ABS" "$(resolve_project "$RPROJ/")"
+assert_eq "resolves '..' segments"          "$RPROJ_ABS" "$(resolve_project "$TMPROOT/rp/other/../proj")"
+assert_eq "resolves '.' relative to cwd"    "$RPROJ_ABS" "$(cd "$RPROJ" && resolve_project .)"
+assert_eq "resolves a relative path"        "$RPROJ_ABS" "$(cd "$TMPROOT/rp/other" && resolve_project ../proj)"
+assert_eq "every spelling gives one container name" \
+    "$(container_name "$RPROJ_ABS")" "$(container_name "$(resolve_project "$TMPROOT/rp/other/../proj/.")")"
+assert_eq "a missing directory is left as given" \
+    "$TMPROOT/rp/missing" "$(resolve_project "$TMPROOT/rp/missing")"
 
 # --- load_env_file ------------------------------------------------------
 
@@ -157,6 +177,80 @@ assert_eq "no .env and no CLI vars yields an empty env spec" "" \
 assert_eq "no .env yields no extra hosts" "" \
     "$(join_bar ${SPEC_HOSTS[@]+"${SPEC_HOSTS[@]}"})"
 
+# --- host skills --------------------------------------------------------
+
+echo "host skills:"
+# Mirror the real layout: a hub folder whose entries are a real skill folder,
+# absolute links into other repos, plus a second folder of relative links into
+# the hub (like ~/.claude/skills -> ../../.agents/skills/x).
+SK="$TMPROOT/skills"
+mkdir -p "$SK/repo/dist/linked" "$SK/hub/real" "$SK/hub/no-skill-md" "$SK/claude" "$SK/other/real" "$SK/other/extra" "$SK/sp ace/with space"
+for d in "$SK/repo/dist/linked" "$SK/hub/real" "$SK/other/real" "$SK/other/extra" "$SK/sp ace/with space"; do
+    echo "---" > "$d/SKILL.md"
+done
+ln -s "$SK/repo/dist/linked" "$SK/hub/linked"
+ln -s "$SK/nowhere" "$SK/hub/dangling"
+touch "$SK/hub/.DS_Store" "$SK/hub/a-file"
+ln -s ../hub/linked "$SK/claude/linked"
+
+hs="$(host_skill_dirs "$SK/hub" | tr '\t' '=' | sort | tr '\n' ' ')"
+REAL_REPO="$(cd -P "$SK/repo/dist/linked" && pwd -P)"
+REAL_HUB="$(cd -P "$SK/hub/real" && pwd -P)"
+assert_eq "lists skill folders, resolving links to the real folder" \
+    "linked=$REAL_REPO real=$REAL_HUB " "$hs"
+assert_contains "follows a chain of relative links" "linked=$REAL_REPO" \
+    "$(host_skill_dirs "$SK/claude" | tr '\t' '=')"
+
+build_container_spec "$TMPROOT/no-such-project" "HOST_SKILLS=$SK/hub,$SK/other"
+skills="$(join_bar ${SPEC_SKILLS[@]+"${SPEC_SKILLS[@]}"} | tr '\t' '=')"
+assert_eq "collects skills from several folders; the first folder wins a name" \
+    "linked=$REAL_REPO|real=$REAL_HUB|extra=$(cd -P "$SK/other/extra" && pwd -P)" "$skills"
+assert_not_contains "HOST_SKILLS never becomes a container env var" "HOST_SKILLS" \
+    "$(join_bar ${SPEC_ENV[@]+"${SPEC_ENV[@]}"})"
+
+render_docker_args
+rendered="$(join_bar ${DOCKER_SPEC_ARGS[@]+"${DOCKER_SPEC_ARGS[@]}"})"
+assert_contains "mounts each skill read-only where pi looks" \
+    "--mount|type=bind,source=$REAL_REPO,target=/home/agent/.agents/skills/linked,readonly" "$rendered"
+assert_contains "and where Claude Code looks" \
+    "--mount|type=bind,source=$REAL_REPO,target=/home/agent/.agent-config/claude/skills/linked,readonly" "$rendered"
+assert_eq "two mounts per skill" "6" "$(printf '%s\n' "${DOCKER_SPEC_ARGS[@]}" | grep -c '^--mount$')"
+
+build_container_spec "$TMPROOT/no-such-project" "HOST_SKILLS=$SK/sp ace"
+render_docker_args
+assert_contains "a path with spaces stays one mount argument" \
+    "source=$(cd -P "$SK/sp ace/with space" && pwd -P),target=/home/agent/.agents/skills/with space,readonly" \
+    "$(join_bar "${DOCKER_SPEC_ARGS[@]}")"
+
+build_container_spec "$TMPROOT/no-such-project"
+assert_eq "off by default" "" "$(join_bar ${SPEC_SKILLS[@]+"${SPEC_SKILLS[@]}"})"
+
+HOST_SKILLS="$SK/other"
+build_container_spec "$TMPROOT/no-such-project"
+assert_contains "an exported HOST_SKILLS enables it everywhere" "extra=" \
+    "$(join_bar ${SPEC_SKILLS[@]+"${SPEC_SKILLS[@]}"} | tr '\t' '=')"
+build_container_spec "$TMPROOT/no-such-project" "HOST_SKILLS="
+assert_eq "-e HOST_SKILLS= turns it off for one run" "" \
+    "$(join_bar ${SPEC_SKILLS[@]+"${SPEC_SKILLS[@]}"})"
+SKPROJ="$TMPROOT/skproj"; mkdir -p "$SKPROJ"
+echo "HOST_SKILLS=$SK/claude" > "$SKPROJ/.env"
+build_container_spec "$SKPROJ"
+assert_eq ".env beats the exported value" "linked=$REAL_REPO" \
+    "$(join_bar ${SPEC_SKILLS[@]+"${SPEC_SKILLS[@]}"} | tr '\t' '=')"
+build_container_spec "$SKPROJ" "HOST_SKILLS=$SK/other"
+assert_contains "-e beats .env" "extra=" \
+    "$(join_bar ${SPEC_SKILLS[@]+"${SPEC_SKILLS[@]}"} | tr '\t' '=')"
+unset HOST_SKILLS
+
+HOME_SAVE="$HOME"; HOME="$SK"
+build_container_spec "$TMPROOT/no-such-project" "HOST_SKILLS=~/other"
+HOME="$HOME_SAVE"
+assert_contains "expands a leading ~" "extra=" \
+    "$(join_bar ${SPEC_SKILLS[@]+"${SPEC_SKILLS[@]}"} | tr '\t' '=')"
+
+warn="$(build_container_spec "$TMPROOT/no-such-project" "HOST_SKILLS=$SK/missing" 2>&1 >/dev/null)"
+assert_contains "warns about a missing folder" "HOST_SKILLS folder not found" "$warn"
+
 # --- render_docker_args -------------------------------------------------
 
 echo "render_docker_args:"
@@ -190,46 +284,74 @@ assert_eq "-p without a value fails" "1" "$rc"
 rc=0; (parse_args proj extra 2>/dev/null) || rc=$?
 assert_eq "a second positional argument fails" "1" "$rc"
 
-# --- generate_compose ---------------------------------------------------
+# --- starting containers (docker stubbed) -------------------------------
 
-echo "generate_compose:"
-build_container_spec "$SPECPROJ" "CLI=1"
-parse_args "$SPECPROJ" -p 3000:3000 -- npm run "dev server"
-compose_file="$(generate_compose "$SPECPROJ" "test_container")"
-compose="$(cat "$compose_file")"
+# Stub docker: `inspect` answers from DOCKER_RUNNING, every call is recorded
+# one argument per line (so boundaries stay visible), separated by "--END--".
+DOCKER_CALLS="$TMPROOT/docker-calls"
+DOCKER_RUNNING=false
+docker() {
+    if [ "$1" = "inspect" ]; then echo "$DOCKER_RUNNING"; return 0; fi
+    printf '%s\n' "$@" "--END--" >> "$DOCKER_CALLS"
+}
+# The recorded `docker run` call, its arguments joined with '|'.
+last_run() {
+    local out="" line in_run=false
+    while IFS= read -r line; do
+        if [ "$line" = "--END--" ]; then in_run=false; continue; fi
+        if [ "$in_run" = false ] && [ "$line" = "run" ]; then in_run=true; out=""; continue; fi
+        [ "$in_run" = true ] && out="${out:+$out|}$line"
+    done < "$DOCKER_CALLS"
+    printf '%s' "$out"
+}
 
-assert_eq "writes into the project's .vm directory" "$SPECPROJ/.vm/docker-compose.yml" "$compose_file"
-assert_contains "names the container"    "container_name: test_container"        "$compose"
-assert_contains "mounts the project"     "- $SPECPROJ:/workspace"                "$compose"
-assert_contains "mounts the config volume" "- agent-sandbox-config:/home/agent/.agent-config" "$compose"
-assert_contains "renders dns entries"    "- 192.168.1.1"                         "$compose"
-assert_contains "renders extra_hosts"    "- \"mini:192.168.178.138\""            "$compose"
-assert_contains "quotes environment entries" "- \"FILE_ONLY=yes\""               "$compose"
-assert_contains "renders ports"          "- \"3000:3000\""                       "$compose"
-assert_contains "renders command as a list so arguments keep their boundaries" \
-    'command: ["npm", "run", "dev server"]' "$compose"
-assert_not_contains "HOST_EXTRA_HOSTS stays out of environment" \
-    "\"HOST_EXTRA_HOSTS=" "$compose"
-
-# YAML sanity: dns/extra_hosts/ports must not be nested under environment.
-assert_eq "keeps service keys as siblings" "4" \
-    "$(grep -c '^    \(environment\|dns\|extra_hosts\|ports\):$' "$compose_file")"
-
-RESOLV_CONF="$TMPROOT/nope.conf"
-build_container_spec "$TMPROOT/no-such-project"
 RESOLV_CONF="$TMPROOT/resolv.conf"
-parse_args "$SPECPROJ"
-compose="$(cat "$(generate_compose "$SPECPROJ" "bare")")"
-assert_not_contains "omits dns when there is none"         "dns:"         "$compose"
-assert_not_contains "omits extra_hosts when there is none" "extra_hosts:" "$compose"
-assert_not_contains "omits ports when there are none"      "ports:"       "$compose"
-assert_not_contains "omits command when there is none"     "command:"     "$compose"
 
-# --- yaml_dq ------------------------------------------------------------
+echo "run_agent:"
+: > "$DOCKER_CALLS"
+run_agent claude "$SPECPROJ" -p 3000:3000 -e CLI=1 -- --model "opus 5" >/dev/null
+run_line="$(last_run)"
+assert_contains "attaches to the terminal and removes the container on exit" \
+    "-it|--rm|--name|$(container_name "$SPECPROJ")" "$run_line"
+assert_contains "mounts the project at its own path" "-v|$SPECPROJ:$SPECPROJ" "$run_line"
+assert_contains "uses the project path as working directory" "-w|$SPECPROJ" "$run_line"
+assert_contains "mounts the config volume" "-v|agent-sandbox-config:/home/agent/.agent-config" "$run_line"
+assert_not_contains "no longer uses /workspace" "/workspace" "$run_line"
+assert_contains "passes the spec (dns, hosts, env)" "--dns|192.168.1.1" "$run_line"
+assert_contains "passes .env variables" "-e|FILE_ONLY=yes" "$run_line"
+assert_contains "passes CLI variables" "-e|CLI=1" "$run_line"
+assert_contains "publishes ports" "-p|3000:3000" "$run_line"
+assert_contains "runs the agent with its arguments, boundaries intact" \
+    "agent-sandbox:latest|claude|--model|opus 5" "$run_line"
 
-echo "yaml_dq:"
-assert_eq "escapes embedded double quotes" '"say \"hi\""' "$(yaml_dq 'say "hi"')"
-assert_eq "escapes backslashes"            '"a\\\\b"'     "$(yaml_dq 'a\\b')"
+DOCKER_RUNNING=true
+: > "$DOCKER_CALLS"
+rc=0; out="$( (run_agent pi "$RPROJ") 2>&1)" || rc=$?
+assert_eq "refuses when the project's container is running" "1" "$rc"
+assert_contains "explains how to stop it" "vm.sh stop $RPROJ_ABS" "$out"
+assert_eq "does not remove or start any container" "" "$(cat "$DOCKER_CALLS")"
+DOCKER_RUNNING=false
+
+echo "cmd_run:"
+: > "$DOCKER_CALLS"
+cmd_run "$SPECPROJ" -- npm run "dev server" >/dev/null
+run_line="$(last_run)"
+assert_contains "runs detached with a TTY and --rm" "-d|-it|--rm" "$run_line"
+assert_contains "uses the same mounts as the agents" "-v|$SPECPROJ:$SPECPROJ|-w|$SPECPROJ" "$run_line"
+assert_contains "runs the command after --, boundaries intact" \
+    "agent-sandbox:latest|npm|run|dev server" "$run_line"
+
+: > "$DOCKER_CALLS"
+cmd_run "$SPECPROJ" >/dev/null
+assert_eq "without -- it runs the image's default command" "agent-sandbox:latest" \
+    "$(last_run | awk -F'|' '{print $NF}')"
+
+: > "$DOCKER_CALLS"
+cmd_run "$ODDPROJ" >/dev/null
+assert_contains "a path with spaces, '#' and ': ' stays one argument" \
+    "-v|$ODDPROJ:$ODDPROJ" "$(last_run)"
+
+unset -f docker
 
 # --- summary ------------------------------------------------------------
 

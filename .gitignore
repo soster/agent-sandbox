@@ -6,5 +6,4 @@ Thumbs.db
 *.swp
 *.swo
 *~
-.vm/
 .env

@@ -2,29 +2,50 @@
 
 ## What This Project Is
 
-A Docker-based sandboxed environment for running AI coding agents (Claude Code, OpenCode, pi) in isolation. Agents get a full dev environment (shell, Python, Node.js, git) without access to the host's home directory, SSH keys, or other projects.
+A Docker-based sandboxed environment for running AI coding agents (Claude Code, pi) in isolation. Agents get a full dev environment (shell, Python with uv, Node.js, a C toolchain, git, gh) without access to the host's home directory, SSH keys, or other projects.
 
 ## Architecture
 
 ```
 agent-sandbox/
 ├── Dockerfile           # Debian base + tools + agents, non-root "agent" user
-├── docker-compose.yml   # Reference template (vm.sh generates per-project files)
-├── entrypoint.sh        # Sets up config symlinks on container startup
 ├── vm.sh                # Wrapper script — all container lifecycle operations
-├── tests/vm-test.sh     # Unit tests for vm.sh helpers (no Docker required)
-├── docs/                # Design spec and implementation plan
+├── tests/vm-test.sh     # Unit tests for vm.sh (docker is stubbed, not needed)
+├── docs/                # Original design spec and implementation plan (historical)
 └── .gitignore
 ```
 
+There is no entrypoint and no Compose file: `vm.sh` starts every container with
+a plain `docker run --rm`.
+
 ### Key Concepts
 
-- **Project mount:** User's project is bind-mounted at `/workspace` inside the container.
-- **Config volume:** `agent-sandbox-config` Docker named volume persists agent config/skills across containers. Entrypoint symlinks it to `~/.claude`, `~/.config/opencode`, `~/.pi`, `~/.agents/skills`, `~/.opencode/skills`, `~/.cache/opencode`.
-- **Agent subcommands:** `claude`, `opencode` and `pi` all route through `run_agent()`. The `AGENTS` table at the top of `vm.sh` maps subcommand → binary → label; adding a harness means adding one line there.
-- **Container spec:** `build_container_spec()` resolves host DNS, `HOST_EXTRA_HOSTS` and `.env`/`-e` variables into `SPEC_DNS`/`SPEC_HOSTS`/`SPEC_ENV`. The `docker run` path renders them via `render_docker_args()`, the compose path via `generate_compose()`. Never duplicate that resolution logic — extend the spec instead.
-- **Per-project compose:** `vm.sh run <project>` generates `<project>/.vm/docker-compose.yml` dynamically. The root `docker-compose.yml` is a reference template only.
-- **Container naming:** `container_name()` sanitizes project path to a valid Docker name.
+- **Project mount:** the project is bind-mounted at its own absolute host path,
+  which is also the working directory. Agents key sessions and memory by working
+  directory, so a shared path like `/workspace` would mix every project's history.
+- **Config volume:** the `agent-sandbox-config` named volume is mounted at
+  `/home/agent/.agent-config`. Each agent is pointed into it by its own variable,
+  set in the `Dockerfile`: `CLAUDE_CONFIG_DIR=…/claude` (holds `.claude.json`
+  too) and `PI_CODING_AGENT_DIR=…/pi`. No symlinks. Both directories exist in the
+  image, owned by `agent`, so Docker seeds a new volume with them and that ownership.
+- **One start path:** `prepare_start()` does everything `run` and the agent
+  subcommands share — validate the project, refuse if its container is running,
+  build the spec, assemble `CONTAINER_ARGS`. `cmd_run` adds `-d -it` and the
+  optional command; `run_agent` adds `-it` and the agent binary.
+- **Agent subcommands:** `claude` and `pi` both route through `run_agent()`. The
+  `AGENTS` table at the top of `vm.sh` maps subcommand → binary → label.
+- **Container spec:** `build_container_spec()` resolves host DNS, `HOST_EXTRA_HOSTS`
+  and `.env`/`-e` variables into `SPEC_DNS`/`SPEC_HOSTS`/`SPEC_ENV`;
+  `render_docker_args()` turns them into flags. Never duplicate that resolution
+  logic — extend the spec instead.
+- **Host skills (`HOST_SKILLS`):** opt-in, comma-separated host folders. Like
+  `HOST_EXTRA_HOSTS` it configures the sandbox and is never passed in as a
+  variable (both are listed in `SANDBOX_KEYS`). `host_skill_dirs()` follows each
+  entry's symlinks to the real folder (Docker would mount a link as a dangling
+  link), keeps only folders with a `SKILL.md`, and each skill is bind-mounted
+  read-only at every path in `SKILL_TARGETS`. Uses `--mount`, not `-v`, so a `:`
+  in a host path cannot split the spec.
+- **Container naming:** `container_name()` sanitizes the project path to a valid Docker name.
 
 ## Building and Testing
 
@@ -33,8 +54,8 @@ agent-sandbox/
 docker build -t agent-sandbox:latest .
 
 # Quick smoke test
-docker run --rm agent-sandbox:latest bash -c 'node --version && python3 --version && git --version'
-docker run --rm agent-sandbox:latest bash -c 'claude --version && opencode --version && pi --version'
+docker run --rm agent-sandbox:latest bash -c 'node --version && python3 --version && uv --version && gh --version'
+docker run --rm agent-sandbox:latest bash -c 'claude --version && pi --version'
 
 # Unit tests for vm.sh (no Docker required)
 ./tests/vm-test.sh
@@ -45,6 +66,8 @@ docker run --rm agent-sandbox:latest bash -c 'claude --version && opencode --ver
 
 Run `./tests/vm-test.sh` after any change to `vm.sh`. It sources the script, so
 `vm.sh` must keep dispatching only under `if [ "${BASH_SOURCE[0]}" = "${0}" ]`.
+The tests replace `docker` with a shell function that records each call, and
+assert on the exact `docker run` arguments.
 
 ## Coding Conventions
 
@@ -57,23 +80,24 @@ Run `./tests/vm-test.sh` after any change to `vm.sh`. It sources the script, so
 - Args parsed into `PARSED_*` globals by the single `parse_args`; everything
   after `--` lands in the `PARSED_CMD` array
 - Container settings resolved into `SPEC_*` globals by `build_container_spec()`
-- Compose generation via `generate_compose()` — outputs YAML to file, returns path via stdout
-- YAML values that come from user input go through `yaml_dq()`
+- Docker arguments are always arrays, never strings, so paths with spaces survive
 - Image name and config volume controlled by `IMAGE_NAME` / `CONFIG_VOLUME` at top of file
 
-### entrypoint.sh
-- `set -e` only (no pipefail needed)
-- All config symlinks go through `link_config <path> <volume-subdir>`
-- Symlink creation is idempotent: checks existence before `ln -s`, so a
-  bind-mounted path (e.g. `~/.config/opencode`) is left alone
-- Creates target directories with `mkdir -p` after symlink (so config volume subdirs exist)
-- Uses `exec "$@"` to replace shell with user command
-
 ### Dockerfile
-- Debian bookworm-slim base
+- Debian trixie-slim base; every version (base tag, Node, uv, gh, each agent) is
+  a pinned `ARG` at the top — never install an unpinned `latest`
+- Node and uv are copied from their official images (`node:<v>-trixie-slim`,
+  `ghcr.io/astral-sh/uv:<v>`); Node needs `libatomic1` from apt
+- gh comes from GitHub's apt repository, pinned with `gh=<version>`; Debian's
+  own `gh` package is years behind
 - All apt installs in single `RUN` with cleanup
+- Claude Code via Anthropic's native installer as the `agent` user, pinned to
+  `CLAUDE_CODE_VERSION`; the same `RUN` deletes the `~/.claude` it leaves behind
+  (config belongs in the volume)
+- pi via npm, root-owned; `DISABLE_AUTOUPDATER=1` — update by bumping the `ARG`
 - Non-root user `agent` (UID 1000) with passwordless sudo
-- Git configured for agent commits: `agent@agent-sandbox.local`
+- Git identity for agent commits (`agent@agent-sandbox.local`) set with
+  `git config --system`: a `--global` in a root `RUN` lands in `/root/.gitconfig`
 
 ### General
 - Cross-platform: macOS (Docker Desktop or Colima) and Linux — no platform-specific code
@@ -84,7 +108,8 @@ Run `./tests/vm-test.sh` after any change to `vm.sh`. It sources the script, so
 ## Important Constraints
 
 - Do not add `code-server` back to the Dockerfile — it was removed due to compatibility issues
-- The `.vm/` directory is generated and gitignored by the project it lives in, not by agent-sandbox
 - Config volume management uses `./vm.sh config` — agents should not assume direct volume access
-- `container_name()` maps every non-alphanumeric character to `_`, so `my-project` becomes `my_project`. Changing this orphans existing containers.
-- pi's config lives at `~/.pi/agent`; the whole `~/.pi` tree is symlinked into the volume so sessions and installed packages persist
+- Containers run with `--rm` and hold no state: config is in the volume, code on the host
+- `resolve_project()` normalises existing paths (`.`, `..`, slashes) but keeps symlinks, so container names stay stable
+- `run` and the agent subcommands refuse to start while the project's container is running; they never `docker rm -f` a running container
+- `container_name()` maps every non-alphanumeric character to `_`, so `my-project` becomes `my_project`. Changing this orphans existing containers
